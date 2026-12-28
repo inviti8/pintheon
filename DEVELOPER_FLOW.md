@@ -175,6 +175,5 @@ pintheon/
 ├── .env.example               # Environment variable template
 ├── .env                       # Local overrides (not committed)
 ├── requirements.txt           # Pinned dependencies
-├── startup.sh                 # Container startup script
 └── .venv/                     # Virtual environment (created by uv)
 ```
