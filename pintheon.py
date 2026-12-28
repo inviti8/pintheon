@@ -821,6 +821,10 @@ def authorized():
         abort(403)
     elif not PINTHEON.verify_authorization(data['client_pub'], data['auth_token']):
         raise Unauthorized()
+    elif not PINTHEON.verify_request(data['client_pub'], data['token']):
+        # Checked last, so that only a request that is otherwise in order
+        # uses up its number. A copy of an earlier request stops here.
+        raise Unauthorized()
     else:
         dash_data = PINTHEON.get_dashboard_data()
         if dash_data is None:

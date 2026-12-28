@@ -2,7 +2,9 @@
 network and database edges are stubbed. See the individual test modules."""
 
 import base64
+import itertools
 import os
+import time
 import sys
 import tempfile
 
@@ -115,9 +117,13 @@ class Client:
         shared = self.priv.exchange(ec.ECDH(), serialization.load_pem_public_key(pem))
         return base64.b64encode(shared).decode('utf-8')
 
-    def session_token(self, machine):
+    # Like the browser: every token is numbered, and a number is used once.
+    _numbers = itertools.count(int(time.time() * 1000000))
+
+    def session_token(self, machine, number=None):
         mac = Macaroon(location='test', identifier='PINTHEON_SESSION', key=self._secret(machine.session_pub))
         mac.add_first_party_caveat('time < ' + str(machine.session_ends))
+        mac.add_first_party_caveat('seq = ' + str(next(Client._numbers) if number is None else number))
         return mac.serialize()
 
     def restore_token(self, machine, nonce):

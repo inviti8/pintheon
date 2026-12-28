@@ -44,8 +44,19 @@ export const start = async () => {
     state.publicKey = await crypto.exportPublic(state.keys.publicKey);
 };
 
+// Every request gets a token of its own, numbered, and the node accepts each
+// number once: a request that someone saw on its way cannot be sent again.
+// The numbers come from the clock, in microseconds, so they keep rising
+// across a reload without anything being stored.
+let lastNumber = 0;
+const requestNumber = () => {
+    lastNumber = Math.max(Date.now() * 1000 + Math.floor(Math.random() * 1000), lastNumber + 1);
+    return lastNumber;
+};
+
 const sessionToken = () =>
-    crypto.macaroon(state.serverKey, state.keys.privateKey, 'PINTHEON_SESSION', ['time < ' + state.expires]);
+    crypto.macaroon(state.serverKey, state.keys.privateKey, 'PINTHEON_SESSION',
+        ['time < ' + state.expires, 'seq = ' + requestNumber()]);
 
 // Fields every session request carries.
 export const credentials = async () => ({ token: await sessionToken(), client_pub: state.publicKey });

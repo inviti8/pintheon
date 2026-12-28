@@ -454,22 +454,75 @@ class PintheonMachine(object):
             return False
         return hmac.compare_digest(str(b64_pub), str(self._client_session_pub))
 
-    def verify_session_token(self, b64_pub, client_token):
-        """Check the session macaroon signature only (no client binding)."""
+    # A session token is made afresh for every request and carries the
+    # request's number as a second caveat, 'seq = N'. The caveat is part of
+    # what is signed, so the number cannot be changed, and the node accepts
+    # each number once: a request that was seen in transit cannot be sent
+    # again. Numbers come from the browser's clock (microseconds), so they
+    # rise without the browser having to remember anything. They are not
+    # compared with the node's clock, and not required to arrive in order:
+    # requests run side by side, and an upload signed minutes ago is checked
+    # only when its body has arrived. So the node simply remembers every
+    # number of the session (a few thousand integers) and forgets them when
+    # the session ends, is replaced, or the node restarts, which ends the
+    # session too.
+    REQUEST_NUMBER = re.compile(r'^seq = ([0-9]{1,18})$')
+    REQUEST_NUMBERS_KEPT = 200000
+    _replay_lock = threading.Lock()
+
+    def _session_token_number(self, b64_pub, client_token):
+        """Check the session macaroon's signature. Returns (valid, number):
+        number is the request number the token carries, or None if it has
+        none. Never raises."""
         try:
             client_mac = Macaroon.deserialize(client_token)
+            caveats = [c.caveat_id.decode('utf-8') if isinstance(c.caveat_id, bytes) else c.caveat_id for c in client_mac.caveats]
+            number = None
+            if len(caveats) == 2:
+                found = self.REQUEST_NUMBER.match(caveats[1])
+                if not found:
+                    return False, None
+                number = int(found.group(1))
+            elif len(caveats) != 1:
+                return False, None
+            mac = Macaroon(
+                location=client_mac.location,
+                identifier='PINTHEON_SESSION',
+                key=self.generate_shared_session_secret(b64_pub)
+            )
+            mac.add_first_party_caveat('time < '+ str(self.session_ends))
+            if number is not None:
+                mac.add_first_party_caveat(caveats[1])
+            return hmac.compare_digest(mac.signature, client_mac.signature), number
         except Exception:
-            # Not a macaroon at all: refuse it like any other bad token.
-            return False
-        mac = Macaroon(
-            location=client_mac.location,
-            identifier='PINTHEON_SESSION',
-            key=self.generate_shared_session_secret(b64_pub)
-        )
+            # Not a macaroon, or not a key: refuse it like any other bad token.
+            return False, None
 
-        mac.add_first_party_caveat('time < '+ str(self.session_ends))
+    def verify_session_token(self, b64_pub, client_token):
+        """Check the session macaroon signature only: no client binding and
+        no single use. For the login itself, which has its own nonce."""
+        return self._session_token_number(b64_pub, client_token)[0]
 
-        return hmac.compare_digest(mac.signature, client_mac.signature)
+    def _forget_request_numbers(self):
+        with self._replay_lock:
+            self._request_floor = -1
+            self._request_seen = set()
+
+    def _take_request_number(self, number):
+        """True the first time a number is presented, False ever after."""
+        with self._replay_lock:
+            seen = self.__dict__.setdefault('_request_seen', set())
+            floor = self.__dict__.get('_request_floor', -1)
+            if number in seen or number <= floor:
+                return False
+            seen.add(number)
+            if len(seen) > self.REQUEST_NUMBERS_KEPT:
+                # Far more than a session produces. Keep the newer half; the
+                # older half is refused from now on, which is still safe.
+                kept = sorted(seen)[len(seen) // 2:]
+                self._request_floor = kept[0] - 1
+                self._request_seen = set(kept)
+            return True
 
     def verify_request(self, b64_pub, client_token):
         # The token is keyed by ECDH with whatever public key the caller
@@ -478,7 +531,10 @@ class PintheonMachine(object):
         if not self.is_session_client(b64_pub):
             return False
 
-        return self.verify_session_token(b64_pub, client_token)
+        valid, number = self._session_token_number(b64_pub, client_token)
+        # The number is only counted once the signature has been checked, so
+        # nobody without the session key can use numbers up.
+        return valid and number is not None and self._take_request_number(number)
 
     def verify_generator(self, client_generator_pub, client_root_token):
         try:
@@ -528,6 +584,7 @@ class PintheonMachine(object):
         self.session_started = datetime.now()
         self.session_ends = self.session_started + timedelta(hours=self.session_hours)
         self.session_nonce = str(uuid.uuid4())
+        self._forget_request_numbers()
 
         return self.session_pub
     
@@ -547,6 +604,7 @@ class PintheonMachine(object):
         self.session_started = None
         self.session_ends = None
         self.session_nonce = None
+        self._forget_request_numbers()
 
     def session_expired(self):
         return self.session_ends is not None and datetime.now() >= self.session_ends
@@ -568,6 +626,7 @@ class PintheonMachine(object):
         self.set_client_session_pub(client_pub)
         self.session_nonce = str(uuid.uuid4())
         self.session_client_id = str(uuid.uuid4())
+        self._forget_request_numbers()
         return self.session_client_id
 
     def authorized(self):
