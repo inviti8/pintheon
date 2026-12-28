@@ -179,6 +179,21 @@ document.addEventListener('init', function(event) {
         return result
     };
 
+    // Show why a request failed when the server says so, else the generic dialog.
+    window.fn.showRequestFailure = function(response){
+        response.clone().json()
+        .then(body => {
+            if(body && typeof body.error === 'string' && body.error.length > 0){
+                ons.notification.alert(body.error);
+            }else{
+                window.dlg.show('fail-dialog');
+            };
+        })
+        .catch(() => {
+            window.dlg.show('fail-dialog');
+        });
+    };
+
     window.fn.quiet_call = async (body, endpoint, callback, method='POST') => {
         let requestBody = JSON.stringify(body);
     
@@ -222,9 +237,8 @@ document.addEventListener('init', function(event) {
             if (response.ok) {
                 return response.json();
             } else {
-                console.log(response)
                 window.dlg.hide('loading-dialog');
-                window.dlg.show('fail-dialog');
+                window.fn.showRequestFailure(response);
                 throw new Error('Request failed with status: ' + response.status );
             }
           })
@@ -254,7 +268,7 @@ document.addEventListener('init', function(event) {
                 };
                 return response.json();
             } else {
-                window.dlg.show('fail-dialog');
+                window.fn.showRequestFailure(response);
                 throw new Error(error_msg);
             }
         })

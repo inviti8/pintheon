@@ -180,7 +180,7 @@ window.dlg.setText = function(id, text) {
     .then(function(dialog) {
       const txt = dialog.querySelector('#'+id+'-text');
       if(txt){
-        txt.innerHTML = text;
+        txt.textContent = text;
       };
     });
   };

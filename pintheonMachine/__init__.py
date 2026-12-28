@@ -26,6 +26,9 @@ from Crypto.Hash import SHA256, HMAC, SHA1
 from pymacaroons import Macaroon, Verifier
 import hashlib
 import hashlib, binascii
+import hmac
+import shutil
+import threading
 from datetime import datetime, timedelta, timezone
 from platformdirs import *
 import re
@@ -37,7 +40,7 @@ from qrcode.image.styles.colormasks import SolidFillColorMask
 from qrcode.image.styles.colormasks import RadialGradiantColorMask
 from PIL import Image, ImageDraw
 import toml
-from stellar_sdk import Asset, Keypair, Network, Server, SorobanServer, soroban_rpc, scval
+from stellar_sdk import Asset, Keypair, Network, Server, SorobanServer, TransactionBuilder, soroban_rpc, scval
 from stellar_sdk import xdr as stellar_xdr
 from .hvym_collective_bindings import Client as Collective
 from .opus_bindings import Client as Opus
@@ -81,13 +84,22 @@ REGISTRY_CONTRACT = 'CA6KQ5GYGI33VZB5IGWW7XXLLHR2MPEBWVDREU4P5ZGCSKRGHXBCRKXV'
 # Default timeout for IPFS API requests (in seconds)
 IPFS_API_TIMEOUT = 60
 IPFS_UPLOAD_TIMEOUT = 300  # Longer timeout for file uploads
+IPFS_GC_TIMEOUT = 600
+
+# How long to wait for a submitted Soroban transaction to be confirmed
+TX_POLL_ATTEMPTS = 20
+TX_POLL_INTERVAL = 3
+
+
+class NodeSetupError(Exception):
+    """A step of establishing the node failed; the message is safe to show."""
 
 
 class PintheonMachine(object):
 
     states = ['spawned', 'initialized', 'establishing', 'idle', 'handling_file', 'redeeming']
 
-    def __init__(self, static_path, db_path, ipfs_daemon='http://127.0.0.1:5001', toml_gen = None, testnet = False, debug = False, fake_ipfs=True):
+    def __init__(self, static_path, db_path, ipfs_daemon='http://127.0.0.1:5001', toml_gen = None, testnet = False, debug = False, fake_ipfs=True, toml_path=None):
         self.config = configparser.ConfigParser()
         self.config_path = Path(db_path).parent / 'pintheon.ini'
         if not os.path.isfile(self.config_path):
@@ -116,9 +128,15 @@ class PintheonMachine(object):
         self.auth_nonce = None
         self.auth_token = None
         self.logged_in = False
+        # Opaque id handed to the browser that authorized, so /admin can tell
+        # the session owner apart from other visitors (UI hint only, not auth).
+        self.session_client_id = None
         self.root_token = None
         self.is_established = False
         self.static_path = static_path
+        # Where the node's own stellar.toml lives. It is node data, so it belongs
+        # in the data directory, not next to the code where an upgrade replaces it.
+        self.toml_dir = toml_path or static_path
         self.logo_url = None
         self.node_contract = None
         self.node_name = None
@@ -172,6 +190,7 @@ class PintheonMachine(object):
         self.block_explorer = "https://stellar.expert/explorer"
         self.testnet_transaction = "/testnet/tx/"
         self.mainnet_transaction = "/public/tx/"
+        self.transaction_path = self.testnet_transaction if self.use_testnet else self.mainnet_transaction
         self.stellar_initializing_keypair = Keypair.random()
         self.stellar_initializing_25519_keypair = Stellar25519KeyPair(self.stellar_initializing_keypair)
         self.XLM_REQUIRED_START_BALANCE = 10
@@ -346,25 +365,26 @@ class PintheonMachine(object):
             if not self.url_host:
                 self.url_host = DEBUG_URL_HOST
         else:
-            self.join_collective()
+            # Each step is checked, and skipped if an earlier attempt already
+            # completed it, so a failed establish can simply be retried.
+            try:
+                already_member = self.is_member()
+            except Exception as e:
+                raise NodeSetupError(f'Could not check collective membership: {e}')
+            if not already_member:
+                joined = self.join_collective()
+                if not joined['success']:
+                    raise NodeSetupError(f"Could not join the collective: {joined['error']}")
             self._update_token_book_balance(self.XLM_ID, self.stellar_xlm_balance())
-            self.node_contract = self.deploy_node_token(name, descriptor)
+            if not isinstance(self.node_contract, str) or not self.node_contract:
+                deployed = self.deploy_node_token(name, descriptor)
+                if not deployed['success']:
+                    raise NodeSetupError(f"Could not deploy the node token: {deployed['error']}")
+                self.node_contract = deployed['address']
 
         self._derive_gateway_host()
 
-        self.stellar_toml = self.TOML_GEN(
-            file_path=self.static_path,
-            org_name=self.node_name,
-            org_dba='Pintheon Node',
-            org_url=self.url_host,
-            org_official_email='hi@pintheon.com',
-            org_support_email='support@pintheon.com',
-            org_twitter='@pintheon',
-            org_description=self.node_descriptor,
-            version=self.version,
-            network_passphrase=self.NETWORK_PASSPHRASE,
-            accounts=[self.stellar_keypair.public_key]
-        )
+        self.stellar_toml = self.load_stellar_toml()
 
         self._update_node_data(self.logo_url, self.node_name, self.node_descriptor, self.node_contract)
 
@@ -393,25 +413,43 @@ class PintheonMachine(object):
 
         return v.verify(client_mac, self.generate_shared_session_secret(b64_pub))
     
-    def verify_request(self, b64_pub, client_token):
-        result = False
+    def is_session_client(self, b64_pub):
+        """True if b64_pub may act for the current session.
 
+        Before a client has been authorized there is nothing to bind to, so
+        any key may take part in the handshake. Once a session is active only
+        the key that authorized it is accepted.
+        """
+        if not self.session_active:
+            return True
+        if not self._client_session_pub or not b64_pub:
+            return False
+        return hmac.compare_digest(str(b64_pub), str(self._client_session_pub))
+
+    def verify_session_token(self, b64_pub, client_token):
+        """Check the session macaroon signature only (no client binding)."""
         if self.DEBUG:
-            result = True
-        else:
-            client_mac = Macaroon.deserialize(client_token)
-            mac = Macaroon(
-                location=client_mac.location,
-                identifier='PINTHEON_SESSION',
-                key=self.generate_shared_session_secret(b64_pub)
-            )
+            return True
 
-            mac.add_first_party_caveat('time < '+ str(self.session_ends))
-            
-            if mac.signature == client_mac.signature:
-                result = True
-        
-        return result
+        client_mac = Macaroon.deserialize(client_token)
+        mac = Macaroon(
+            location=client_mac.location,
+            identifier='PINTHEON_SESSION',
+            key=self.generate_shared_session_secret(b64_pub)
+        )
+
+        mac.add_first_party_caveat('time < '+ str(self.session_ends))
+
+        return hmac.compare_digest(mac.signature, client_mac.signature)
+
+    def verify_request(self, b64_pub, client_token):
+        # The token is keyed by ECDH with whatever public key the caller
+        # supplies, so on its own it proves nothing about who is calling.
+        # It only authenticates once the key is tied to the authorized client.
+        if not self.is_session_client(b64_pub):
+            return False
+
+        return self.verify_session_token(b64_pub, client_token)
 
     def verify_generator(self, client_generator_pub, client_root_token):
         result = False
@@ -420,13 +458,16 @@ class PintheonMachine(object):
 
         server_mac.add_first_party_caveat('nonce == '+self.session_nonce)
 
-        if client_generator_pub == self._client_node_pub and server_mac.signature == client_mac.signature:
+        if client_generator_pub == self._client_node_pub and hmac.compare_digest(server_mac.signature, client_mac.signature):
             result = True
         
         return result
     
     def verify_authorization(self, b64_pub, client_token):
         result = False
+
+        if not self.is_session_client(b64_pub) or self.auth_nonce is None:
+            return False
 
         client_mac = Macaroon.deserialize(client_token)
 
@@ -438,7 +479,7 @@ class PintheonMachine(object):
         mac.add_first_party_caveat('nonce == '+self.auth_nonce)
         mac.add_first_party_caveat('time < '+ str(self.session_ends))
 
-        if mac.signature == client_mac.signature:
+        if hmac.compare_digest(mac.signature, client_mac.signature):
             result = True
         
         return result
@@ -468,9 +509,32 @@ class PintheonMachine(object):
         self.session_active = False
         self.logged_in = False
         self._client_session_pub = None
+        self.session_client_id = None
         self.session_started = None
         self.session_ends = None
         self.session_nonce = None
+
+    def session_expired(self):
+        return self.session_ends is not None and datetime.now() >= self.session_ends
+
+    def expire_session(self):
+        """Tear down a timed-out session, whatever stage it had reached."""
+        if self.state == 'establishing':
+            self.init_reset()
+        elif self.logged_in:
+            self.deauthorized()
+        self.end_session()
+
+    def bind_session_client(self, client_pub):
+        """Tie the session to the client that just proved ownership.
+
+        The login nonce is single use: rotating it means a captured
+        /authorize request cannot be replayed to take the session over.
+        """
+        self.set_client_session_pub(client_pub)
+        self.session_nonce = str(uuid.uuid4())
+        self.session_client_id = str(uuid.uuid4())
+        return self.session_client_id
 
     def authorized(self):
         if self.stellar_keypair == None:
@@ -497,7 +561,7 @@ class PintheonMachine(object):
         lock_keys = Keypair.from_secret(launch_key.strip())
         lock_kp = Stellar25519KeyPair(lock_keys)
         caveats = {
-        'network' : 'testnet'
+        'network' : 'testnet' if self.use_testnet else 'mainnet'
         }
 
         return StellarSharedKeyTokenVerifier(lock_kp, launch_token.strip(), token_type=TokenType.SECRET, caveats=caveats)
@@ -549,14 +613,21 @@ class PintheonMachine(object):
         return {'node_id': self.uid, 'node_pub': self.node_pub, 'root_token': self.root_token, 'master_key': self.master_key}
     
     def token_send(self, token_id, recieving_address, amount):
-         token = Opus(token_id, self.soroban_rpc_url, self.NETWORK_PASSPHRASE)
-         tx = self._token_send(token, recieving_address, amount, token_id)
-         current_balance = self._token_balance(token)
-         if current_balance != None:
-            self._update_token_book_balance(self.OPUS_ID, current_balance)
+        token = Opus(token_id, self.soroban_rpc_url, self.NETWORK_PASSPHRASE)
+        logo = self.opus_logo if token_id == self.OPUS_ID else self.stellar_logo
+        transaction = self._token_send(token, recieving_address, amount, logo)
 
-         return tx
-    
+        # Refresh the balance of the token that was actually sent.
+        try:
+            if token_id == self.OPUS_ID:
+                self.update_opus_balance()
+            elif token_id == self.XLM_ID:
+                self.update_xlm_balance()
+        except Exception as e:
+            print(f'Balance refresh failed: {e}')
+
+        return transaction
+
     def opus_symbol(self):
         return self._token_symbol(self.opus)
 
@@ -598,48 +669,100 @@ class PintheonMachine(object):
             print(f'Contract call failed: {e}')
             return {'success': False, 'error': str(e)}
 
+    # -------- CONTRACT TRANSACTIONS --------
+    # Every state-changing contract call goes through _contract_tx so that
+    # signing, submission, waiting and error reporting happen in one place.
+
+    def _submit_and_wait(self, tx):
+        """Sign and submit an assembled contract transaction, then wait for it.
+
+        Returns {'status', 'hash', 'error'} where status is:
+          'success' - confirmed on the ledger
+          'failed'  - rejected, or confirmed as failed
+          'pending' - accepted but not confirmed within the wait. It may still
+                      land, so callers must not treat this as "did not happen".
+        """
+        tx.sign()
+        sent = self.soroban_server.send_transaction(tx)
+        outcome = {'status': 'pending', 'hash': sent.hash, 'error': None}
+
+        if sent.status in (soroban_rpc.SendTransactionStatus.ERROR, soroban_rpc.SendTransactionStatus.TRY_AGAIN_LATER):
+            outcome['status'] = 'failed'
+            outcome['error'] = f"Transaction was not accepted by the network ({sent.status.value})"
+            return outcome
+
+        for _ in range(TX_POLL_ATTEMPTS):
+            status = self.soroban_server.get_transaction(sent.hash).status
+            if status == soroban_rpc.GetTransactionStatus.SUCCESS:
+                outcome['status'] = 'success'
+                return outcome
+            if status != soroban_rpc.GetTransactionStatus.NOT_FOUND:
+                outcome['status'] = 'failed'
+                outcome['error'] = f"Transaction status: {status}"
+                return outcome
+            time.sleep(TX_POLL_INTERVAL)
+
+        outcome['error'] = (
+            f"Transaction {sent.hash} was submitted but not confirmed after "
+            f"{TX_POLL_ATTEMPTS * TX_POLL_INTERVAL} seconds. It may still complete: "
+            "check the block explorer before trying again."
+        )
+        return outcome
+
+    def _contract_tx(self, func, *args, **kwargs):
+        """Simulate, sign, submit and wait for one contract call.
+
+        Returns (outcome, tx). tx is None if the call failed before submission.
+        """
+        call_result = self._safe_contract_call(func, *args, **kwargs)
+        if not call_result['success']:
+            return {'status': 'failed', 'hash': None, 'error': call_result['error']}, None
+
+        tx = call_result['result']
+        try:
+            return self._submit_and_wait(tx), tx
+        except Exception as e:
+            return {'status': 'failed', 'hash': None, 'error': str(e)}, tx
+
+    def _transaction_record(self, outcome, logo):
+        """The transaction summary the dashboard displays."""
+        record = {
+            'hash': outcome['hash'],
+            'successful': outcome['status'] == 'success',
+            'pending': outcome['status'] == 'pending',
+            'transaction_url': None,
+            'logo': logo,
+        }
+        if outcome['hash']:
+            record['transaction_url'] = self.block_explorer + self.transaction_path + outcome['hash']
+        if not record['successful']:
+            record['error'] = outcome['error']
+        return record
+
+    def _call_failure(self, outcome):
+        return {'success': False, 'error': outcome['error'], 'pending': outcome['status'] == 'pending', 'hash': outcome['hash']}
+
     def join_collective(self):
-        call_result = self._safe_contract_call(
+        outcome, tx = self._contract_tx(
             self.hvym_collective.join,
             caller=self.stellar_keypair.public_key,
             source=self.stellar_keypair.public_key,
             signer=self.stellar_keypair
         )
-        if not call_result['success']:
-            return call_result
+        if outcome['status'] != 'success':
+            return self._call_failure(outcome)
+
         try:
-            tx = call_result['result']
-            tx.sign()
-            send_transaction = self.soroban_server.send_transaction(tx)
-            max_attempts = 10
-            attempts = 0
-            while attempts < max_attempts:
-                get_transaction_data = self.soroban_server.get_transaction(send_transaction.hash)
-                if get_transaction_data.status != soroban_rpc.GetTransactionStatus.NOT_FOUND:
-                    break
-                time.sleep(3)
-                attempts += 1
-            
-            if get_transaction_data.status == soroban_rpc.GetTransactionStatus.SUCCESS:
-                try:
-                    res = tx.result()
-                    return {'success': True, 'result': res}
-                except Exception as result_error:
-                    print(f'Warning: Could not get result from tx.result(): {result_error}')
-                    return {'success': True, 'result': None}
-            else:
-                return {'success': False, 'error': f"Transaction status: {get_transaction_data.status}"}
-        except Exception as e:
-            print(f'Error in join_collective tx: {e}')
-            return {'success': False, 'error': str(e)}
+            return {'success': True, 'result': tx.result()}
+        except Exception:
+            return {'success': True, 'result': None}
 
     def is_member(self):
         tx = self.hvym_collective.is_member(self.stellar_keypair.public_key)
         return tx.result()
     
     def deploy_node_token(self, name, descriptor):
-        print('deploy node token')
-        call_result = self._safe_contract_call(
+        outcome, tx = self._contract_tx(
             self.hvym_collective.deploy_node_token,
             caller=self.stellar_keypair.public_key,
             name=self._to_bytes(name),
@@ -647,39 +770,23 @@ class PintheonMachine(object):
             source=self.stellar_keypair.public_key,
             signer=self.stellar_keypair
         )
-        if not call_result['success']:
-            print(f'Error in deploy_node_token: {call_result}')
-            return call_result
+        if outcome['status'] != 'success':
+            return self._call_failure(outcome)
+
+        return self._deployed_address(tx, outcome)
+
+    def _deployed_address(self, tx, outcome):
+        # A transaction hash is not a contract address: never store one as such.
         try:
-            tx = call_result['result']
-            tx.sign()
-            send_transaction = self.soroban_server.send_transaction(tx)
-            max_attempts = 10
-            attempts = 0
-            while attempts < max_attempts:
-                get_transaction_data = self.soroban_server.get_transaction(send_transaction.hash)
-                if get_transaction_data.status != soroban_rpc.GetTransactionStatus.NOT_FOUND:
-                    break
-                time.sleep(3)
-                attempts += 1
-            
-            if get_transaction_data.status == soroban_rpc.GetTransactionStatus.SUCCESS:
-                try:
-                    address = tx.result().address
-                    return {'success': True, 'address': address}
-                except Exception as addr_error:
-                    print(f'Warning: Could not get address from tx.result(): {addr_error}')
-                    return {'success': True, 'address': send_transaction.hash}
-            else:
-                return {'success': False, 'error': f"Transaction status: {get_transaction_data.status}"}
+            return {'success': True, 'address': tx.result().address}
         except Exception as e:
-            print(f'Error in deploy_node_token tx: {e}')
-            return {'success': False, 'error': str(e)}
+            return {'success': False, 'hash': outcome['hash'], 'error': f"Contract deployed in transaction {outcome['hash']} but its address could not be read: {e}"}
 
     def deploy_ipfs_token(self, name, ipfs_hash, file_type, gateways, ipns_hash=None):
         # Handle ipns_hash - convert to bytes or None (treat "NONE" as None)
         ipns_hash_val = self._to_bytes(ipns_hash) if ipns_hash and ipns_hash != "NONE" else None
-        call_result = self._safe_contract_call(
+
+        outcome, tx = self._contract_tx(
             self.hvym_collective.deploy_ipfs_token,
             caller=self.stellar_keypair.public_key,
             name=self._to_bytes(name),
@@ -690,56 +797,20 @@ class PintheonMachine(object):
             source=self.stellar_keypair.public_key,
             signer=self.stellar_keypair
         )
-        if not call_result['success']:
-            return call_result
+        if outcome['status'] != 'success':
+            return self._call_failure(outcome)
+
+        # Bookkeeping must not turn a confirmed deployment into a reported failure.
         try:
-            tx = call_result['result']
-            tx.sign()
-            send_transaction = self.soroban_server.send_transaction(tx)
-            max_attempts = 10
-            attempts = 0
-            while attempts < max_attempts:
-                get_transaction_data = self.soroban_server.get_transaction(send_transaction.hash)
-                if get_transaction_data.status != soroban_rpc.GetTransactionStatus.NOT_FOUND:
-                    break
-                time.sleep(3)
-                attempts += 1
-            
-            if get_transaction_data.status == soroban_rpc.GetTransactionStatus.SUCCESS:
-                self.update_opus_balance()
-                self.add_file_token_to_toml(name, ipfs_hash)
-                # For contract deployment, we need to extract the contract address
-                # Try to get the contract address from the transaction result
-                try:
-                    # First, try to get the address from the original transaction object
-                    # This might work if the transaction object still has the result cached
-                    address = tx.result().address
-                    return {'success': True, 'address': address}
-                except Exception as addr_error:
-                    print(f'Warning: Could not get address from tx.result(): {addr_error}')
-                    try:
-                        # Try to extract from transaction metadata
-                        if hasattr(get_transaction_data, 'result_meta_xdr') and get_transaction_data.result_meta_xdr:
-                            # The contract address might be in the transaction metadata
-                            # For now, use transaction hash as fallback
-                            address = send_transaction.hash
-                        else:
-                            address = send_transaction.hash
-                        return {'success': True, 'address': address}
-                    except Exception as meta_error:
-                        print(f'Warning: Could not extract from metadata: {meta_error}')
-                        # Return transaction hash as final fallback
-                        return {'success': True, 'address': send_transaction.hash}
-            else:
-                return {'success': False, 'error': f"Transaction status: {get_transaction_data.status}"}
+            self.update_opus_balance()
+            self.add_file_token_to_toml(name, ipfs_hash)
         except Exception as e:
-            print(f'Error in deploy_ipfs_token tx: {e}')
-            traceback.print_exc()
-            return {'success': False, 'error': str(e)}
+            print(f'Post-deploy bookkeeping failed: {e}')
+
+        return self._deployed_address(tx, outcome)
 
     def publish_file(self, ipfs_hash):
-        transaction = {'hash': None, 'successful': False, 'transaction_url': None, 'logo': self.stellar_logo}
-        call_result = self._safe_contract_call(
+        outcome, tx = self._contract_tx(
             self.hvym_collective.publish_file,
             caller=self.stellar_keypair.public_key,
             publisher=self._to_bytes(self.stellar_25519_keypair.public_key()),
@@ -747,36 +818,10 @@ class PintheonMachine(object):
             source=self.stellar_keypair.public_key,
             signer=self.stellar_keypair
         )
-        if not call_result['success']:
-            transaction['error'] = call_result['error']
-            return transaction
-        try:
-            tx = call_result['result']
-            tx.sign()
-            send_transaction = self.soroban_server.send_transaction(tx)
-            max_attempts = 10
-            attempts = 0
-            while attempts < max_attempts:
-                get_transaction_data = self.soroban_server.get_transaction(send_transaction.hash)
-                if get_transaction_data.status != soroban_rpc.GetTransactionStatus.NOT_FOUND:
-                    break
-                time.sleep(3)
-                attempts += 1
-            if get_transaction_data.status == soroban_rpc.GetTransactionStatus.SUCCESS:
-                transaction['hash'] = send_transaction.hash
-                transaction['successful'] = True
-                transaction['transaction_url'] = self.block_explorer + self.testnet_transaction + transaction['hash']
-            else:
-                transaction['error'] = f"Transaction status: {get_transaction_data.status}"
-        except Exception as e:
-            print(f'Error in publish_file tx: {e}')
-            transaction['error'] = str(e)
-        return transaction
+        return self._transaction_record(outcome, self.stellar_logo)
 
-    
     def publish_encrypted_file(self, recipient, ipfs_hash):
-        transaction = {'hash': None, 'successful': False, 'transaction_url': None, 'logo': self.stellar_logo}
-        call_result = self._safe_contract_call(
+        outcome, tx = self._contract_tx(
             self.hvym_collective.publish_encrypted_share,
             caller=self.stellar_keypair.public_key,
             publisher=self._to_bytes(self.stellar_25519_keypair.public_key()),
@@ -785,31 +830,7 @@ class PintheonMachine(object):
             source=self.stellar_keypair.public_key,
             signer=self.stellar_keypair
         )
-        if not call_result['success']:
-            transaction['error'] = call_result['error']
-            return transaction
-        try:
-            tx = call_result['result']
-            tx.sign()
-            send_transaction = self.soroban_server.send_transaction(tx)
-            max_attempts = 10
-            attempts = 0
-            while attempts < max_attempts:
-                get_transaction_data = self.soroban_server.get_transaction(send_transaction.hash)
-                if get_transaction_data.status != soroban_rpc.GetTransactionStatus.NOT_FOUND:
-                    break
-                time.sleep(3)
-                attempts += 1
-            if get_transaction_data.status == soroban_rpc.GetTransactionStatus.SUCCESS:
-                transaction['hash'] = send_transaction.hash
-                transaction['successful'] = True
-                transaction['transaction_url'] = self.block_explorer + self.testnet_transaction + transaction['hash']
-            else:
-                transaction['error'] = f"Transaction status: {get_transaction_data.status}"
-        except Exception as e:
-            print(f'Error in publish_encrypted_file tx: {e}')
-            transaction['error'] = str(e)
-        return transaction
+        return self._transaction_record(outcome, self.stellar_logo)
 
     # -------- PIN SERVICE METHODS --------
 
@@ -849,8 +870,7 @@ class PintheonMachine(object):
             transaction['error'] = f'Balance check failed: {str(e)}'
             return transaction
 
-        # Build and submit transaction
-        call_result = self._safe_contract_call(
+        outcome, tx = self._contract_tx(
             self.pin_service.create_pin,
             caller=self.stellar_keypair.public_key,
             cid=self._to_bytes(cid),
@@ -861,45 +881,24 @@ class PintheonMachine(object):
             source=self.stellar_keypair.public_key,
             signer=self.stellar_keypair
         )
-        if not call_result['success']:
-            transaction['error'] = call_result['error']
+        transaction = self._transaction_record(outcome, self.stellar_logo)
+        if not transaction['successful']:
             return transaction
+
         try:
-            tx = call_result['result']
-            tx.sign()
-            send_transaction = self.soroban_server.send_transaction(tx)
-            max_attempts = 10
-            attempts = 0
-            while attempts < max_attempts:
-                get_transaction_data = self.soroban_server.get_transaction(send_transaction.hash)
-                if get_transaction_data.status != soroban_rpc.GetTransactionStatus.NOT_FOUND:
-                    break
-                time.sleep(3)
-                attempts += 1
-            if get_transaction_data.status == soroban_rpc.GetTransactionStatus.SUCCESS:
-                transaction['hash'] = send_transaction.hash
-                transaction['successful'] = True
-                transaction['transaction_url'] = self.block_explorer + self.testnet_transaction + transaction['hash']
-                # Extract slot_id from result
-                try:
-                    slot_id = tx.result()
-                except:
-                    slot_id = None
-                # Update file record
-                self._open_db()
-                file = Query()
-                self.file_book.update({
-                    'Pinned': True, 'PinSlotId': slot_id,
-                    'PinQty': pin_qty, 'PinsRemaining': pin_qty,
-                    'PinOfferPrice': offer_price
-                }, file.CID == cid)
-                self.db.close()
-                transaction['slot_id'] = slot_id
-            else:
-                transaction['error'] = f"Transaction status: {get_transaction_data.status}"
-        except Exception as e:
-            print(f'Error in create_pin_request tx: {e}')
-            transaction['error'] = str(e)
+            slot_id = tx.result()
+        except Exception:
+            slot_id = None
+
+        self._open_db()
+        file = Query()
+        self.file_book.update({
+            'Pinned': True, 'PinSlotId': slot_id,
+            'PinQty': pin_qty, 'PinsRemaining': pin_qty,
+            'PinOfferPrice': offer_price
+        }, file.CID == cid)
+        self.db.close()
+        transaction['slot_id'] = slot_id
         return transaction
 
     def cancel_pin_request(self, cid):
@@ -917,46 +916,25 @@ class PintheonMachine(object):
 
         slot_id = file_data['PinSlotId']
 
-        call_result = self._safe_contract_call(
+        outcome, tx = self._contract_tx(
             self.pin_service.cancel_pin,
             caller=self.stellar_keypair.public_key,
             slot_id=slot_id,
             source=self.stellar_keypair.public_key,
             signer=self.stellar_keypair
         )
-        if not call_result['success']:
-            transaction['error'] = call_result['error']
+        transaction = self._transaction_record(outcome, self.stellar_logo)
+        if not transaction['successful']:
             return transaction
-        try:
-            tx = call_result['result']
-            tx.sign()
-            send_transaction = self.soroban_server.send_transaction(tx)
-            max_attempts = 10
-            attempts = 0
-            while attempts < max_attempts:
-                get_transaction_data = self.soroban_server.get_transaction(send_transaction.hash)
-                if get_transaction_data.status != soroban_rpc.GetTransactionStatus.NOT_FOUND:
-                    break
-                time.sleep(3)
-                attempts += 1
-            if get_transaction_data.status == soroban_rpc.GetTransactionStatus.SUCCESS:
-                transaction['hash'] = send_transaction.hash
-                transaction['successful'] = True
-                transaction['transaction_url'] = self.block_explorer + self.testnet_transaction + transaction['hash']
-                # Reset pin fields
-                self._open_db()
-                file = Query()
-                self.file_book.update({
-                    'Pinned': False, 'PinSlotId': None,
-                    'PinQty': 0, 'PinsRemaining': 0,
-                    'PinOfferPrice': 0
-                }, file.CID == cid)
-                self.db.close()
-            else:
-                transaction['error'] = f"Transaction status: {get_transaction_data.status}"
-        except Exception as e:
-            print(f'Error in cancel_pin_request tx: {e}')
-            transaction['error'] = str(e)
+
+        self._open_db()
+        file = Query()
+        self.file_book.update({
+            'Pinned': False, 'PinSlotId': None,
+            'PinQty': 0, 'PinsRemaining': 0,
+            'PinOfferPrice': 0
+        }, file.CID == cid)
+        self.db.close()
         return transaction
 
     def refresh_pin_status(self, cid):
@@ -1017,53 +995,42 @@ class PintheonMachine(object):
          token = self._bind_ipfs_token(token_id)
          return self._token_balance(token) / 10
 
+    def _file_token_result(self, cid, token, transaction):
+        """Wrap a file-token transaction and refresh the file's balance if it landed."""
+        if not transaction['successful']:
+            return {'success': False, 'tx': transaction, 'error': transaction.get('error')}
+
+        current_balance = self._token_balance(token)
+        if current_balance is not None:
+            self.update_file_balance(cid, current_balance)
+        return {'success': True, 'tx': transaction}
+
     def ipfs_token_mint(self, cid, token_id, recieving_address, amount):
         token = self._bind_ipfs_token(token_id)
-        call_result = self._safe_contract_call(
-            self._token_mint,
-            token,
-            recieving_address,
-            amount,
-            self.stellar_logo,
-            True
-        )
-        if not call_result['success']:
-            return call_result
-        try:
-            tx = call_result['result']
-            current_balance = self._token_balance(token)
-            if current_balance is not None:
-                self.update_file_balance(cid, current_balance)
-            return {'success': True, 'tx': tx}
-        except Exception as e:
-            print(f'Error in ipfs_token_mint: {e}')
-            return {'success': False, 'error': str(e)}
-    
+        transaction = self._token_mint(token, recieving_address, amount, self.stellar_logo, True)
+        return self._file_token_result(cid, token, transaction)
+
+    def file_mint_landed(self, cid, token_id):
+        """True if an earlier, unconfirmed mint for this file did reach the ledger.
+
+        Lets tokenizing be retried after a timeout without minting twice.
+        """
+        token = self._bind_ipfs_token(token_id)
+        current_balance = self._token_balance(token)
+        if not current_balance:
+            return False
+        self.update_file_balance(cid, current_balance)
+        self.set_file_mint_pending(cid, False)
+        return True
+
     def ipfs_custodial_mint(self, cid, token_id, amount):
         return self.ipfs_token_mint(cid, token_id, self.stellar_keypair.public_key, amount)
     
     def ipfs_token_send(self, cid, token_id, recieving_address, amount):
         token = self._bind_ipfs_token(token_id)
-        call_result = self._safe_contract_call(
-            self._token_send,
-            token,
-            recieving_address,
-            amount,
-            self.stellar_logo,
-            False
-        )
-        if not call_result['success']:
-            return call_result
-        try:
-            tx = call_result['result']
-            current_balance = self._token_balance(token)
-            if current_balance is not None:
-                self.update_file_balance(cid, current_balance)
-            return {'success': True, 'tx': tx}
-        except Exception as e:
-            print(f'Error in ipfs_token_send: {e}')
-            return {'success': False, 'error': str(e)}
-    
+        transaction = self._token_send(token, recieving_address, amount, self.stellar_logo, False)
+        return self._file_token_result(cid, token, transaction)
+
     def _bind_ipfs_token(self, token_id):
          return IPFS_Token(token_id, self.soroban_rpc_url, self.NETWORK_PASSPHRASE)
     
@@ -1085,10 +1052,10 @@ class PintheonMachine(object):
             return None
     
     def _token_send(self, token, recieving_address, amount, logo, convert_to_stroops=True):
-        transaction = {'hash': None, 'successful': False, 'transaction_url': None, 'logo': logo}
         if convert_to_stroops:
             amount = amount * 10**7
-        call_result = self._safe_contract_call(
+
+        outcome, tx = self._contract_tx(
             token.transfer,
             from_=self.stellar_keypair.public_key,
             to_muxed=recieving_address,
@@ -1096,70 +1063,21 @@ class PintheonMachine(object):
             source=self.stellar_keypair.public_key,
             signer=self.stellar_keypair
         )
-        if not call_result['success']:
-            transaction['error'] = call_result['error']
-            return transaction
-        try:
-            tx = call_result['result']
-            tx.sign()
-            send_transaction = self.soroban_server.send_transaction(tx)
-            max_attempts = 10
-            attempts = 0
-            while attempts < max_attempts:
-                get_transaction_data = self.soroban_server.get_transaction(send_transaction.hash)
-                if get_transaction_data.status != soroban_rpc.GetTransactionStatus.NOT_FOUND:
-                    break
-                time.sleep(3)
-                attempts += 1
-            if get_transaction_data.status == soroban_rpc.GetTransactionStatus.SUCCESS:
-                transaction['hash'] = send_transaction.hash
-                transaction['successful'] = True
-                transaction['transaction_url'] = self.block_explorer + self.testnet_transaction + transaction['hash']
-            else:
-                transaction['error'] = f"Transaction status: {get_transaction_data.status}"
-        except Exception as e:
-            print(f'Error in _token_send tx: {e}')
-            transaction['error'] = str(e)
-        return transaction
-    
+        return self._transaction_record(outcome, logo)
+
     def _token_mint(self, token, recieving_address, amount, logo, file_token= False):
-         if not file_token:
-             amount = amount * 10**7
-             
-         transaction = {'hash': None, 'successful': False, 'transaction_url': None, 'logo': logo}
-         call_result = self._safe_contract_call(
+        if not file_token:
+            amount = amount * 10**7
+
+        outcome, tx = self._contract_tx(
             token.mint,
             recieving_address,
             amount,
             source=self.stellar_keypair.public_key,
             signer=self.stellar_keypair
         )
-         if not call_result['success']:
-            transaction['error'] = call_result['error']
-            return transaction
-         try:
-            tx = call_result['result']
-            tx.sign()
-            send_transaction = self.soroban_server.send_transaction(tx)
-            max_attempts = 10
-            attempts = 0
-            while attempts < max_attempts:
-                get_transaction_data = self.soroban_server.get_transaction(send_transaction.hash)
-                if get_transaction_data.status != soroban_rpc.GetTransactionStatus.NOT_FOUND:
-                    break
-                time.sleep(3)
-                attempts += 1
-            if get_transaction_data.status == soroban_rpc.GetTransactionStatus.SUCCESS:
-                transaction['hash'] = send_transaction.hash
-                transaction['successful'] = True
-                transaction['transaction_url'] = self.block_explorer + self.testnet_transaction + transaction['hash']
-            else:
-                transaction['error'] = f"Transaction status: {get_transaction_data.status}"
-         except Exception as e:
-            print(f'Error in _token_mint tx: {e}')
-            transaction['error'] = str(e)
-         return transaction
-    
+        return self._transaction_record(outcome, logo)
+
     def _token_symbol(self, token):
         call_result = self._safe_contract_call(
             token.symbol,
@@ -1178,7 +1096,7 @@ class PintheonMachine(object):
     
     def _initialize_token_book_data(self):
         xlm_balance = self.stellar_xlm_balance()
-        opus_balance = float("{:.2f}".format(self.xlm_to_stroops(self.opus_balance())))
+        opus_balance = self.opus_balance()
 
         xlm_data = {'Name': 'xlm', 'TokenId': self.XLM_ID, 'Balance': xlm_balance, 'Logo': self.stellar_logo}
         opus_data = {'Name': 'opus', 'TokenId': self.OPUS_ID, 'Balance': opus_balance, 'Logo': self.opus_logo}
@@ -1200,7 +1118,7 @@ class PintheonMachine(object):
         balance = None
         self._open_db()
         token = Query()
-        data = self.token_book.search( token.TokenId == token_id)
+        data = self.token_book.get(token.TokenId == token_id)
         if data != None:
             balance = data['Balance']
         self.db.close()
@@ -1231,6 +1149,80 @@ class PintheonMachine(object):
         
         return out_url
     
+    def _wallet_qr_files(self):
+        return [
+            ('stellar_logo.png', 'stellar_wallet_qr.png', STELLAR_BG_RGB, STELLAR_FG_RGB),
+            ('opus.png', 'opus_wallet_qr.png', OPUS_BG_RGB, OPUS_FG_RGB),
+        ]
+
+    def _write_wallet_qr_codes(self):
+        for logo, out, back, front in self._wallet_qr_files():
+            self._custom_qr_code(
+                self.stellar_keypair.public_key,
+                os.path.join(self.static_path, logo),
+                os.path.join(self.static_path, out),
+                back, front)
+
+    def _ensure_wallet_qr_codes(self):
+        """The QR images are generated files; an upgrade that replaces the
+        code directory removes them, so recreate any that are missing."""
+        try:
+            if any(not os.path.exists(os.path.join(self.static_path, out)) for _, out, _, _ in self._wallet_qr_files()):
+                self._write_wallet_qr_codes()
+        except Exception as e:
+            print(f'Could not write wallet QR codes: {e}')
+
+    def stellar_toml_file(self):
+        return os.path.join(self.toml_dir, 'stellar.toml')
+
+    def _stellar_public_key(self):
+        if self.stellar_keypair is not None:
+            return self.stellar_keypair.public_key
+        try:
+            self._open_db()
+            record = self.stellar_book.get(doc_id=1)
+            self.db.close()
+        except Exception:
+            return None
+        return record['pub'] if record else None
+
+    def _migrate_stellar_toml(self):
+        """Earlier versions kept the node's stellar.toml in the code's static
+        directory. Carry it over once, unless it is still the blank template."""
+        target = self.stellar_toml_file()
+        legacy = os.path.join(self.static_path, 'stellar.toml')
+        if os.path.exists(target) or not os.path.exists(legacy):
+            return
+        if os.path.abspath(legacy) == os.path.abspath(target):
+            return
+        try:
+            data = toml.load(legacy)
+        except Exception:
+            return
+        if data.get('ACCOUNTS') or data.get('CURRENCIES') or data.get('SUBSCRIBER_DIRECTORIES'):
+            shutil.copyfile(legacy, target)
+
+    def load_stellar_toml(self):
+        """Open (or create) this node's stellar.toml and bring the parts the
+        node is the authority on up to date: network, account, and the
+        organisation block while it is still unset."""
+        os.makedirs(self.toml_dir, exist_ok=True)
+        self._migrate_stellar_toml()
+        account = self._stellar_public_key()
+        accounts = [account] if account else []
+        documentation = {
+            'ORG_NAME': self.node_name,
+            'ORG_DBA': 'Pintheon Node',
+            'ORG_URL': self.url_host,
+            'ORG_OFFICIAL_EMAIL': 'hi@pintheon.com',
+            'ORG_SUPPORT_EMAIL': 'support@pintheon.com',
+            'ORG_TWITTER': '@pintheon',
+            'ORG_DESCRIPTION': self.node_descriptor,
+        }
+        generator = self.TOML_GEN(file_path=self.toml_dir)
+        generator.sync(documentation, self.version, self.NETWORK_PASSPHRASE, accounts)
+        return generator
+
     def _create_shared_secret(self, b64_pub, server_priv):
         pem_string = self.pem_format(b64_pub)
         pub_key = serialization.load_pem_public_key(pem_string.encode('utf-8'), default_backend())
@@ -1284,6 +1276,7 @@ class PintheonMachine(object):
          self.db.close()
          self.stellar_keypair = Keypair.from_secret(keypair['priv'])
          self.stellar_25519_keypair = Stellar25519KeyPair(self.stellar_keypair)
+         self._ensure_wallet_qr_codes()
          
          try:
             self.stellar_account = self.stellar_server.accounts().account_id(self.stellar_keypair.public_key).call()
@@ -1295,7 +1288,7 @@ class PintheonMachine(object):
     def stellar_set_home_domain(self, domain):
         try:
             # Load the issuer account from Horizon
-            account = server.load_account(account_id=self.stellar_keypair.public_key)
+            account = self.stellar_server.load_account(account_id=self.stellar_keypair.public_key)
 
             # Build the transaction to set home_domain
             transaction = (
@@ -1313,7 +1306,7 @@ class PintheonMachine(object):
             transaction.sign(self.stellar_keypair)
 
             # Submit to the network
-            response = server.submit_transaction(transaction)
+            response = self.stellar_server.submit_transaction(transaction)
             return {'success': True, 'result': response}
             
         except Exception as e:
@@ -1395,12 +1388,10 @@ class PintheonMachine(object):
             self._update_customization()
             self.active_page = 'establish'
             self.logged_in = True
-            self._custom_qr_code(self.stellar_keypair.public_key, './static/stellar_logo.png', './static/stellar_wallet_qr.png', STELLAR_BG_RGB, STELLAR_FG_RGB )
-            self._custom_qr_code(self.stellar_keypair.public_key, './static/opus.png', './static/opus_wallet_qr.png', OPUS_BG_RGB, OPUS_FG_RGB )
+            self._write_wallet_qr_codes()
             return True
         else:
-            self._custom_qr_code(self.stellar_keypair.public_key, './static/stellar_logo.png', './static/stellar_wallet_qr.png', STELLAR_BG_RGB, STELLAR_FG_RGB )
-            self._custom_qr_code(self.stellar_keypair.public_key, './static/opus.png', './static/opus_wallet_qr.png', OPUS_BG_RGB, OPUS_FG_RGB )
+            self._write_wallet_qr_codes()
             return False
     
     @property
@@ -1459,8 +1450,8 @@ class PintheonMachine(object):
         self._update_customization()
         self._update_node_data(self.logo_url, self.node_name, self.node_descriptor, self.node_contract)
         # Ensure stellar_toml is reinitialized on resume
-        if self.stellar_toml is None and self.TOML_GEN is not None:
-            self.stellar_toml = self.TOML_GEN(file_path=self.static_path)
+        if self.TOML_GEN is not None:
+            self.stellar_toml = self.load_stellar_toml()
         return True
 
     def do_redeem(self):
@@ -1632,29 +1623,37 @@ class PintheonMachine(object):
         # Truncate the string to max allowed length (253 - 1 for '.')
         return key[:253-1] + '.' if len(key) > 253 else key
 
+    def _ipfs_post(self, url, **kwargs):
+        """POST to the Kubo RPC API; None if the daemon cannot be reached."""
+        try:
+            return requests.post(url, timeout=IPFS_API_TIMEOUT, **kwargs)
+        except requests.exceptions.RequestException as e:
+            print(f'IPFS daemon unreachable: {e}')
+            return None
+
     def get_stats(self, stat_type):
         url = f'{self.ipfs_endpoint}/stats/{stat_type}?'
-        response = requests.post(url, timeout=IPFS_API_TIMEOUT)
+        response = self._ipfs_post(url)
 
         #return requests.post(url)
         # print('stat res : ',response.json())
         # print(response.text)
-        if response.status_code == 200:
+        if response is not None and response.status_code == 200:
                 return response
         else:
-                return jsonify({'error': 'stats not available.'}), 400
+                return None
         
     def get_peer_id(self):
         url = f'{self.ipfs_endpoint}/config?arg=Identity.PeerID'
-        response = requests.post(url, timeout=IPFS_API_TIMEOUT)
+        response = self._ipfs_post(url)
 
         #return requests.post(url)
         # print(response)
         # print(response.text)
-        if response.status_code == 200:
+        if response is not None and response.status_code == 200:
                 return response
         else:
-                return jsonify({'error': 'stats not available.'}), 400
+                return None
         
     def pin_cid_to_ipfs(self, cid):
         # print('pin_cid_to_ipfs')
@@ -1673,40 +1672,53 @@ class PintheonMachine(object):
                 print(response.text)
                 return None
         
+    def _mfs_remove(self, mfs_path):
+        response = self._ipfs_post(f'{self.ipfs_endpoint}/files/rm', params={'arg': mfs_path, 'force': 'true'})
+        return response is not None and response.status_code == 200
+
+    def _collect_garbage(self):
+        try:
+            requests.post(f'{self.ipfs_endpoint}/repo/gc', timeout=IPFS_GC_TIMEOUT)
+        except requests.exceptions.RequestException as e:
+            print(f'IPFS garbage collection did not finish: {e}')
+
+    def _collect_garbage_in_background(self):
+        # Collection walks the whole repo and can take minutes; the caller only
+        # needs the file gone from the node's records, not the space back yet.
+        threading.Thread(target=self._collect_garbage, daemon=True).start()
+
     def remove_file_from_ipfs(self, cid):
-        print('remove_file_from_ipfs')
-        url = f'{self.ipfs_endpoint}/pin/rm?arg={cid}&recursive=true'
-        print(url)
-        response = requests.post(url, timeout=IPFS_API_TIMEOUT)
+        """Unpin a file, drop it from its directory and from the file list.
+        Returns the remaining file records, or None if IPFS refused."""
+        self._open_db()
+        record = self.file_book.get(Query().CID == cid)
+        self.db.close()
 
-        print(response.text)
+        response = self._ipfs_post(f'{self.ipfs_endpoint}/pin/rm', params={'arg': cid, 'recursive': 'true'})
+        if response is None:
+            return None
+        if response.status_code != 200 and 'not pinned' not in response.text:
+            return None
 
-        if response.status_code == 200:
-                url = f'{self.ipfs_endpoint}/repo/gc'
-                data = response.json()
-                print(data)
-                if cid == self.homepage_hash:
-                    self.homepage_hash = 'none'
-                    self.update_customization()
+        # A copy in a directory keeps the blocks alive and stays published, so
+        # take it out and republish the directory without it.
+        directory = (record or {}).get('Directory') or '/'
+        if record and directory != '/':
+            if self._mfs_remove(directory.rstrip('/') + '/' + record['Name']):
+                self._auto_publish_directory_to_ipns(directory)
 
-                response = requests.post(url, timeout=IPFS_API_TIMEOUT)
-                if response.status_code == 200:
-                    print(response)
-                    print(response.text)
-                    ipfs_data = response.text
-                    print(ipfs_data)
-                    self._open_db()
-                    File = Query()
-                    self.file_book.remove(File.CID == cid)
-                    all_file_info = self.file_book.all()
-                    self.db.close()
+        if cid == self.homepage_hash:
+            self.homepage_hash = 'none'
+            self.update_customization()
 
-                    return all_file_info
-                else:
-                     return None
-        else:
-             return None
-        
+        self._open_db()
+        self.file_book.remove(Query().CID == cid)
+        all_file_info = self.file_book.all()
+        self.db.close()
+
+        self._collect_garbage_in_background()
+        return all_file_info
+
     def get_files(self):
         self._open_db()
         all_file_info = self.file_book.all()
@@ -1727,7 +1739,7 @@ class PintheonMachine(object):
         peer_id = None
         try:
             peer_id_response = self.get_peer_id()
-            if peer_id_response.status_code == 200:
+            if peer_id_response is not None:
                 peer_id = peer_id_response.json()['Value']
         except Exception:
             pass
@@ -1769,15 +1781,13 @@ class PintheonMachine(object):
 
     def get_file_list(self):
         url = f'{self.ipfs_endpoint}/files/ls'
-        response = requests.post(url, timeout=IPFS_API_TIMEOUT)
+        response = self._ipfs_post(url)
 
         #return requests.post(url)
-        print(response)
-        print(response.text)
-        if response.status_code == 200:
+        if response is not None and response.status_code == 200:
                 return response
         else:
-                return jsonify({'error': 'stats not available.'}), 400
+                return None
 
     def create_mfs_directory(self, path):
         """Create an MFS directory at the given path."""
@@ -1908,7 +1918,7 @@ class PintheonMachine(object):
             subscriber_pub: Subscriber's Stellar 25519 public key (directory name)
             ipns_hash: IPNS key ID (k51qzi5...)
         """
-        toml_path = os.path.join(self.static_path, 'stellar.toml')
+        toml_path = self.stellar_toml_file()
         try:
             if os.path.exists(toml_path):
                 with open(toml_path, 'r') as f:
@@ -2007,12 +2017,12 @@ class PintheonMachine(object):
 
     def get_peer_list(self):
         url = f'{self.ipfs_endpoint}/bootstrap/list'
-        response = requests.post(url, timeout=IPFS_API_TIMEOUT)
+        response = self._ipfs_post(url)
 
-        if response.status_code == 200:
+        if response is not None and response.status_code == 200:
                 return response
         else:
-                return jsonify({'error': 'stats not available.'}), 400
+                return None
 
     def file_name_exists(self, file_name, file_type):
         result = False
@@ -2027,11 +2037,11 @@ class PintheonMachine(object):
 
         return result
     
-    def file_hash_exists(self, file_name, file_type):
+    def file_hash_exists(self, cid, file_type):
         result = False
         self._open_db()
         file = Query()
-        record = self.file_book.get(file.Name == file_name and file.Type == file_type)
+        record = self.file_book.get((file.CID == cid) & (file.Type == file_type))
 
         if record != None:
             result = True
@@ -2044,7 +2054,7 @@ class PintheonMachine(object):
         result = False
         self._open_db()
         file = Query()
-        record = self.file_book.get(file.CID == cid and file.Type == 'text/html')
+        record = self.file_book.get((file.CID == cid) & (file.Type == 'text/html'))
 
         if record != None :
             result = True
@@ -2097,10 +2107,16 @@ class PintheonMachine(object):
 
         return file_data
     
-    def update_file_contract_id(self, cid, contract_id):
+    def set_file_mint_pending(self, cid, pending):
         self._open_db()
         file = Query()
-        self.file_book.update({'ContractID': contract_id}, file.CID == cid)
+        self.file_book.update({'MintPending': pending}, file.CID == cid)
+        self.db.close()
+
+    def update_file_contract_id(self, cid, contract_id, mint_pending=False):
+        self._open_db()
+        file = Query()
+        self.file_book.update({'ContractID': contract_id, 'MintPending': mint_pending}, file.CID == cid)
         all_file_info = self.file_book.all()
         self.db.close()
 
@@ -2249,12 +2265,12 @@ class PintheonMachine(object):
 
     def ipfs_repo_stats(self):
         url = f'{self.ipfs_endpoint}/repo/stat?size-only=false&human=true'
-        response = requests.post(url, timeout=IPFS_API_TIMEOUT)
+        response = self._ipfs_post(url)
 
-        if response.status_code == 200:
+        if response is not None and response.status_code == 200:
                 return response
         else:
-                return jsonify({'error': 'stats not available.'}), 400
+                return None
 
     def add_file_to_ipfs(self, file_name, file_type, file_data, is_logo=False, is_bg_img=False, encrypted=False, receiver_pub=None, return_file_info=False, mfs_directory=None, auto_publish_ipns=True):
         if self.FAKE_IPFS:
@@ -2321,7 +2337,7 @@ class PintheonMachine(object):
                     record = self.file_book.get(file.CID == cid)
 
                     if record != None:
-                        self.file_book.update(file_info)
+                        self.file_book.update(file_info, file.CID == cid)
                     else:
                         self.file_book.insert(file_info)
 
@@ -2385,51 +2401,61 @@ class PintheonMachine(object):
             return None
         
     def upload_folder_to_ipfs(self, folder_path):
+        """Add a local folder to IPFS as one wrapped directory.
+
+        Returns {'directory_hash': ..., 'files': [...]} or None on failure.
+        """
         if self.FAKE_IPFS:
-            return self.create_fake_ipfs_data()
+            fake = self.create_fake_ipfs_data()
+            return {'directory_hash': FAKE_IPFS_FILE1, 'files': fake}
+
+        url = f'{self.ipfs_endpoint}/add'
+        parts = []
+        for root, dirs, file_names in os.walk(folder_path):
+            for file_name in file_names:
+                file_path = os.path.join(root, file_name)
+                rel_path = os.path.relpath(file_path, folder_path).replace(os.sep, '/')
+                with open(file_path, 'rb') as f:
+                    parts.append(('file', (rel_path, f.read(), 'application/octet-stream')))
+        if not parts:
+            return None
+
+        params = {
+            'wrap-with-directory': 'true',
+            'chunker': 'size-262144',
+            'cid-version': '0',
+            'hash': 'sha2-256',
+            'pin': 'true'
+        }
+        try:
+            response = requests.post(url, files=parts, params=params, timeout=IPFS_UPLOAD_TIMEOUT)
+        except requests.exceptions.RequestException as e:
+            print(f'IPFS daemon unreachable: {e}')
+            return None
+        if response.status_code != 200:
+            return None
+
+        # /add answers with one JSON object per line; the wrapping directory
+        # is the entry with an empty name.
+        entries = [json.loads(line) for line in response.text.splitlines() if line.strip()]
+        directory = next((e for e in entries if e.get('Name', '') == ''), None)
+        if directory is None:
+            return None
+
+        cid = self.pin_cid_to_ipfs(directory['Hash'])
+        if cid is None:
+            return None
+
+        record = {'Name': os.path.basename(os.path.normpath(folder_path)), 'Type': 'directory', 'Encrypted': False, 'Hash': directory['Hash'], 'CID': cid, 'ContractID': "", 'Size': directory.get('Size', 0), 'IsLogo': False, 'IsBgImg': False, 'Balance': 0, 'ReceiverPub': None, 'Directory': '/', 'IPNSHash': None, 'Pinned': False, 'PinSlotId': None, 'PinQty': 0, 'PinsRemaining': 0, 'PinOfferPrice': 0}
+        self._open_db()
+        file = Query()
+        if self.file_book.get(file.CID == cid) != None:
+            self.file_book.update(record, file.CID == cid)
         else:
-            url = f'{self.ipfs_endpoint}/add'
-            files = {}
-            for root, dirs, files in os.walk(folder_path):
-                for file in files:
-                    file_path = os.path.join(root, file)
-                    with open(file_path, 'rb') as f:
-                        files[file] = (file, f.read(), 'application/octet-stream')
-            params = {
-                'quiet': 'false',
-                'quieter': 'false',
-                'silent': 'false',
-                'progress': 'false',
-                'trickle': 'false',
-                'only-hash': 'false',
-                'wrap-with-directory': 'true',
-                'chunker': 'size-262144',
-                'raw-leaves': 'false',
-                'nocopy': 'false',
-                'fscache': 'false',
-                'cid-version': '0',
-                'hash': 'sha2-256',
-                'inline': 'false',
-                'inline-limit': '32',
-                'pin': 'true'
-            }
-            response = requests.post(url, files=files, params=params)
-            if response.status_code == 200:
-                ipfs_data = response.json()
-                cid = self.pin_cid_to_ipfs(ipfs_data['Hash'])
-                if cid != None:
-                    self._open_db()
-                    file = Query()
-                    record = self.file_book.get(file.CID == cid)
-                    if record != None:
-                        self.file_book.update({'Name': ipfs_data['Name'], 'Type': 'directory', 'Encrypted': False, 'Hash': ipfs_data['Hash'], 'CID': cid, 'ContractID': "", 'Size': ipfs_data['Size'], 'IsLogo': False, 'IsBgImg': False, 'Balance': 0, 'RecieverPub': None})
-                    else:
-                        self.file_book.insert({'Name': ipfs_data['Name'], 'Type': 'directory', 'Encrypted': False, 'Hash': ipfs_data['Hash'], 'CID': cid, 'ContractID': "", 'Size': ipfs_data['Size'], 'IsLogo': False, 'IsBgImg': False, 'Balance': 0, 'RecieverPub': None})
-                    all_file_info = self.file_book.all()
-                    self.db.close()
-                    return all_file_info
-            else:
-                return None
+            self.file_book.insert(record)
+        self.db.close()
+
+        return {'directory_hash': cid, 'files': [e for e in entries if e.get('Name', '') != '']}
 
     def get_dashboard_data(self):
         # Ensure hosts are just hostnames, not full URLs
@@ -2483,7 +2509,7 @@ class PintheonMachine(object):
             self.db.close()
 
 
-            if repo_response.status_code == 200:
+            if repo_response is not None:
                 repo = repo_response.json()
                 repo['RepoSize'] = repo['RepoSize'] / (1024 * 1024)
                 repo['StorageMax'] = repo['StorageMax'] / (1024 * 1024)
@@ -2494,6 +2520,9 @@ class PintheonMachine(object):
                 del repo['RepoPath']
                 del repo['Version']
                 result['repo'] = repo
+            else:
+                # IPFS daemon unreachable: keep the dashboard usable
+                result['repo'] = {'RepoSize': "0.00", 'StorageMax': "0.00", 'usedPercentage': 0}
 
             result['access_tokens'] = access_tokens
 
@@ -2506,7 +2535,7 @@ class PintheonMachine(object):
             if files_list != None:
                 result['file_list'] = files_list
 
-            if peer_id_response.status_code == 200:
+            if peer_id_response is not None:
                 result['peer_id'] = peer_id_response.json()['Value']
 
             # Build directory list with IPNS info
@@ -2538,7 +2567,7 @@ class PintheonMachine(object):
         peers = self.peer_book.all()
         self.db.close()
 
-        if peer_id_response.status_code == 200:
+        if peer_id_response is not None:
                 result['peer_id'] = peer_id_response.json()['Value']
 
         result['peer_list'] = peers

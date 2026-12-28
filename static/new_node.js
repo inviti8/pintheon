@@ -172,7 +172,7 @@ document.addEventListener('init', function(event) {
             establish();
         };
         
-        page.querySelector('ons-toolbar .center').innerHTML = page.data.title;
+        page.querySelector('ons-toolbar .center').textContent = page.data.title;
         window.rndr.nodeCardHeader(window.constants.LOGO, 'PINTHEON', 'HVYM Network');
     }
 });

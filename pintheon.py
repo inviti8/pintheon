@@ -3,13 +3,14 @@ import requests
 import zipfile
 import tempfile
 from flask import Flask, render_template, request, session, abort, redirect, jsonify, url_for, send_file, make_response, send_from_directory
-from flask_cors import CORS, cross_origin
+from flask_cors import cross_origin
+import hmac
 from werkzeug.exceptions import BadRequest, Unauthorized, Forbidden, NotFound, HTTPException
 from pymacaroons import Macaroon, Verifier
 from tinydb import TinyDB, Query
 import config
 from StellarTomlGenerator import StellarTomlGenerator
-from pintheonMachine import PintheonMachine
+from pintheonMachine import PintheonMachine, NodeSetupError
 from pymacaroons import Macaroon, Verifier, MACAROON_V1, MACAROON_V2
 from functools import wraps
 import mimetypes
@@ -21,10 +22,18 @@ from flask_limiter.util import get_remote_address
 app = Flask(__name__)
 app.secret_key = os.urandom(24)
 
+def _client_address():
+    """Who to count a request against. Behind nginx the app is reached over a
+    unix socket and has no peer address; nginx then sets X-Real-IP itself, so
+    it is only trusted in that case (a direct client could forge it)."""
+    if request.remote_addr:
+        return request.remote_addr
+    return request.headers.get('X-Real-IP') or '127.0.0.1'
+
 # Initialize rate limiter
 limiter = Limiter(
     app=app,
-    key_func=get_remote_address,
+    key_func=_client_address,
     default_limits=["5000 per day", "500 per hour"],
     storage_uri="memory://",
 )
@@ -32,7 +41,8 @@ MEGABYTE = (2 ** 10) ** 2
 app.config['MAX_CONTENT_LENGTH'] = None
 app.config['MAX_FORM_MEMORY_SIZE'] = 200 * MEGABYTE
 
-CORS(app)
+# No app-wide CORS: session routes are same-origin only. The access-token API
+# routes opt in individually with @cross_origin().
 
 SCRIPT_DIR = os.path.abspath( os.path.dirname( __file__ ) )
 
@@ -47,6 +57,7 @@ PINTHEON = PintheonMachine(
     db_path=DB_PATH,
     ipfs_daemon=config.IPFS_DAEMON,
     toml_gen=StellarTomlGenerator,
+    toml_path=os.path.join(config.DATA_DIR, 'well-known'),
     testnet=(config.NETWORK == 'testnet'),
     debug=config.DEBUG,
     fake_ipfs=config.FAKE_IPFS,
@@ -55,6 +66,16 @@ if PINTHEON.state == None or PINTHEON.state == 'spawned':
      PINTHEON.initialize()
 
 ##UTILITIES###
+
+SESSION_BROWSER_COOKIE = 'pintheon_session_browser'
+
+def _is_session_browser():
+    """True if this request comes from the browser that authorized the session."""
+    expected = PINTHEON.session_client_id
+    presented = request.cookies.get(SESSION_BROWSER_COOKIE)
+    if not expected or not presented:
+        return False
+    return hmac.compare_digest(presented, expected)
 
 def _load_components(comp):
    result = None
@@ -108,6 +129,10 @@ def require_session_state(state='idle', active=True):
             print(f"DEBUG: require_session_state decorator called for {f.__name__}")
             print(f"DEBUG: required state: {state}, current state: {PINTHEON.state}")
             print(f"DEBUG: active required: {active}, session_active: {PINTHEON.session_active}")
+            if active and PINTHEON.session_expired():
+                print(f"DEBUG: Session expired")
+                PINTHEON.expire_session()
+                raise Unauthorized()
             if active and not PINTHEON.session_active:
                 print(f"DEBUG: Session not active")
                 abort(403)
@@ -196,6 +221,8 @@ def _handle_upload(required, request, is_logo=False, is_bg_img=False, encrypted=
         if 'receiver_pub' not in request.form:
             return "Missing required field 'receiver_pub' for encrypted upload", 400
         receiver_pub = request.form['receiver_pub']
+        # the upload was already read above; rewind so the archive is not empty
+        file.stream.seek(0)
         file_data = PINTHEON.stellar_shared_archive(file, receiver_pub)
         file_name = f"{file.filename}.7z"
         file_type = 'application/x-7z-compressed'
@@ -213,6 +240,52 @@ def _handle_upload(required, request, is_logo=False, is_bg_img=False, encrypted=
     else:
         return ipfs_response
     
+def _session_form_authorized():
+    """Session check for routes that also accept an access token.
+
+    Mirrors require_session_state + require_token_verification for form posts.
+    """
+    if 'token' not in request.form or 'client_pub' not in request.form:
+        return False
+    if PINTHEON.session_expired():
+        PINTHEON.expire_session()
+        return False
+    if not PINTHEON.session_active or PINTHEON.state != 'idle':
+        return False
+    return PINTHEON.verify_request(request.form['client_pub'], request.form['token'])
+
+def _safe_relative_path(name):
+    """Normalise an uploaded relative path; None if it tries to leave its folder."""
+    name = (name or '').replace('\\', '/')
+    parts = [p for p in name.split('/') if p not in ('', '.')]
+    if not parts or any(p == '..' or ':' in p for p in parts):
+        return None
+    return os.path.join(*parts)
+
+def _transaction_response(result, failure_message):
+    """Dashboard payload for the outcome of a contract call.
+
+    The machine reports either a transaction record ({'successful': ...}) or a
+    wrapper ({'success': ..., 'tx' | 'error': ...}); both are reported the same
+    way: 'success' is true only if the transaction is confirmed.
+    """
+    data = PINTHEON.get_dashboard_data() or {}
+    record = result.get('tx', result) if isinstance(result, dict) else result
+    ok = isinstance(result, dict) and result.get('success', True) is not False
+    if isinstance(record, dict) and 'successful' in record:
+        ok = ok and bool(record['successful'])
+
+    data['transaction_data'] = record
+    data['success'] = ok
+    if ok:
+        return jsonify(data)
+
+    error = record.get('error') if isinstance(record, dict) else None
+    if error is None and isinstance(result, dict):
+        error = result.get('error')
+    data['error'] = str(error) if error else failure_message
+    return jsonify(data), 400
+
 def _get_file_cid(file, files):
     cid = None
     if files != None:
@@ -437,7 +510,6 @@ def admin():
             raise Forbidden()
     print('-----------------------------------')
     print(PINTHEON.state)
-    print(request.headers)
     print(PINTHEON.soroban_online())
     print('-----------------------------------')
 
@@ -452,6 +524,9 @@ def admin():
     PINTHEON.opus_logo = url_for('static', filename='opus.png')
     PINTHEON.boros_logo = url_for('static', filename='boros.png')
 
+    if PINTHEON.session_expired():
+        PINTHEON.expire_session()
+
     pub = PINTHEON.session_pub
     if not PINTHEON.logged_in:
         pub = PINTHEON.new_session()
@@ -459,6 +534,10 @@ def admin():
     template = PINTHEON.view_template
     components=_load_components(PINTHEON.view_components)
     page = PINTHEON.active_page
+    # A live session belongs to one browser. Anyone else gets the login page;
+    # authenticating with the keystore there takes the session over.
+    if PINTHEON.state == 'idle' and PINTHEON.logged_in and not _is_session_browser():
+        page = 'authorize'
     js=_load_js(PINTHEON.view_components)
     logo=PINTHEON.logo_url
     customization = PINTHEON.get_customization()
@@ -476,7 +555,7 @@ def admin():
 
 @app.route('/.well-known/stellar.toml')
 def stellar_toml():
-    toml_file = os.path.join(SCRIPT_DIR, "static", "stellar.toml")
+    toml_file = PINTHEON.stellar_toml_file()
     if not os.path.exists(toml_file):
         abort(404)
     response = make_response(send_file(toml_file, mimetype='text/plain'))
@@ -485,13 +564,12 @@ def stellar_toml():
     return response
 
 @app.route('/update_stellar_toml', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub'], source='form')
 @require_session_state(state='idle', active=True)
 @require_token_verification('client_pub', 'token', source='form')
 def update_stellar_toml():
-    custom_path = os.path.join(SCRIPT_DIR, 'static', 'stellar.toml')
+    custom_path = PINTHEON.stellar_toml_file()
     
     # Handle file upload
     if 'file' not in request.files:
@@ -508,8 +586,11 @@ def update_stellar_toml():
             toml.loads(content)  # Will raise exception if invalid
             
             # Save the file
+            os.makedirs(os.path.dirname(custom_path), exist_ok=True)
             with open(custom_path, 'w') as f:
                 f.write(content)
+            # Reload so the node's network and account are re-applied to the upload
+            PINTHEON.stellar_toml = PINTHEON.load_stellar_toml()
             
             return jsonify({'success': True, 'message': 'stellar.toml updated'})
         except Exception as e:
@@ -528,7 +609,6 @@ def top_up_stellar():
    return render_template(template, page=page, js=js, qr=qr)
 
 @app.route('/end_session', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub'], source='json')
 @require_session_state(active=True)
@@ -538,8 +618,11 @@ def end_session():
     PINTHEON.end_session()
     return jsonify({'authorized': False}), 200
    
+# Deliberately not bound to the session client: this is the only way out of a
+# half-finished setup after a page reload has discarded the client's keys. It
+# only acts while 'establishing' and only discards that unfinished setup.
 @app.route('/reset_init', methods=['POST'])
-@cross_origin()
+@limiter.limit("10 per minute")
 @require_local_access
 def reset_init():
      if PINTHEON.state == 'establishing':
@@ -550,7 +633,6 @@ def reset_init():
      return jsonify({'authorized': False}), 200
 
 @app.route('/new_node', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub', 'launch_key', 'launch_token', 'generator_pub'], source='json')
 @require_session_state(state='initialized', active=False)
@@ -574,44 +656,56 @@ def new_node():
         return jsonify({'error': 'Launch Token Invalid'}), 400
 
 @app.route('/establish', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub', 'name', 'descriptor', 'meta_data', 'host'], source='json')
 @require_session_state(state='establishing', active=True)
 @require_token_verification('client_pub', 'token', source='json')
 def establish():
     data = request.get_json()
-    PINTHEON.set_node_data(data['name'], data['descriptor'], data['meta_data'], data['host'])
+    try:
+        PINTHEON.set_node_data(data['name'], data['descriptor'], data['meta_data'], data['host'])
+    except NodeSetupError as e:
+        # Still 'establishing': the operator can fix the cause and try again.
+        return jsonify({'error': str(e)}), 400
     PINTHEON.established()
     return PINTHEON.establish_data(), 200
 
 @app.route('/authorize', methods=['POST'])
 @limiter.limit("10 per minute")
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub', 'auth_token', 'generator_pub'], source='json')
 def authorize():
     data = request.get_json()
-    if PINTHEON.session_active or not PINTHEON.state == 'idle':
+    if not PINTHEON.state == 'idle':
         abort(403)
-    elif not PINTHEON.token_not_expired(data['client_pub'], data['token']) or not PINTHEON.verify_request(data['client_pub'], data['token']) or not PINTHEON.verify_generator(data['generator_pub'], data['auth_token']):
+    if PINTHEON.session_expired():
+        # The page holding this login form is stale; it has to be reloaded.
+        PINTHEON.expire_session()
+        raise Unauthorized()
+    # The session token is checked unbound here on purpose: the keystore proof
+    # (verify_generator) is what authenticates, and it lets the owner log in
+    # from a new browser, replacing whichever client held the session before.
+    if not PINTHEON.token_not_expired(data['client_pub'], data['token']) or not PINTHEON.verify_session_token(data['client_pub'], data['token']) or not PINTHEON.verify_generator(data['generator_pub'], data['auth_token']):
         raise Unauthorized()
     else:
-        PINTHEON.set_client_session_pub(data['client_pub'])
+        client_id = PINTHEON.bind_session_client(data['client_pub'])
         PINTHEON.authorized()
         dash_data = PINTHEON.get_dashboard_data()
         if dash_data is None:
             return jsonify({'error': 'Cannot get dash data'}), 400
         else:
-            return dash_data, 200
+            response = jsonify(dash_data)
+            response.set_cookie(SESSION_BROWSER_COOKIE, client_id, httponly=True, samesite='Strict', secure=request.is_secure, path='/admin')
+            return response, 200
 
 @app.route('/authorized', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'auth_token', 'client_pub'], source='json')
 def authorized():
     data = request.get_json()
-    print(data)
+    if PINTHEON.session_expired():
+        PINTHEON.expire_session()
+        abort(403)
     if not PINTHEON.token_not_expired(data['client_pub'], data['token']) or (not PINTHEON.session_active or not PINTHEON.state == 'idle'):
         abort(403)
     elif not PINTHEON.verify_authorization(data['client_pub'], data['auth_token']):
@@ -621,25 +715,19 @@ def authorized():
         if dash_data is None:
             return jsonify({'error': 'Cannot get dash data'}), 400
         else:
-            print('@@@@@')
-            print(dash_data)
             return dash_data, 200
 
 @app.route('/deauthorize', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub'], source='json')
 @require_session_state(active=True)
 @require_token_verification('client_pub', 'token', source='json')
 def deauthorize():
-    data = request.get_json()
-    print(data)
     PINTHEON.deauthorized()
     PINTHEON.end_session()
     return jsonify({'authorized': False}), 200
 
 @app.route('/upload', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_session_state(state='idle', active=True)
 @require_token_verification('client_pub', 'token', source='form')
@@ -731,11 +819,16 @@ def api_list_ipns_keys():
 @app.route('/api_publish_directory', methods=['POST'])
 @cross_origin()
 @require_local_access
-@require_fields(['access_token', 'directory'], source='form')
+@require_fields(['directory'], source='form')
 def api_publish_directory():
-    """Manually publish an MFS directory to IPNS."""
-    token = request.form['access_token']
-    if not PINTHEON.authorize_access_token(token):
+    """Manually publish an MFS directory to IPNS.
+
+    Accepts an access token (API clients) or a session token (the dashboard).
+    """
+    if 'access_token' in request.form:
+        if not PINTHEON.authorize_access_token(request.form['access_token']):
+            abort(403)
+    elif not _session_form_authorized():
         abort(403)
 
     directory = request.form['directory']
@@ -751,7 +844,6 @@ def api_publish_directory():
         return jsonify({'error': 'Failed to publish directory to IPNS'}), 400
 
 @app.route('/create_directory', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub', 'name'], source='form')
 @require_session_state(state='idle', active=True)
@@ -769,7 +861,6 @@ def create_directory():
         return jsonify({'error': 'Failed to create directory'}), 400
 
 @app.route('/list_directories', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub'], source='form')
 @require_session_state(state='idle', active=True)
@@ -798,7 +889,10 @@ def api_upload_folder():
         for file in files:
             if file.filename == '':
                 continue
-            file_path = os.path.join(temp_dir, file.filename)
+            rel_path = _safe_relative_path(file.filename)
+            if rel_path is None:
+                return jsonify({'error': 'Invalid file path: {}'.format(file.filename)}), 400
+            file_path = os.path.join(temp_dir, rel_path)
             os.makedirs(os.path.dirname(file_path), exist_ok=True)
             file.save(file_path)
         
@@ -813,7 +907,6 @@ def api_upload_folder():
             return jsonify({'error': 'Failed to upload folder to IPFS'}), 500
 
 @app.route('/update_logo', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub'], source='form')
 @require_session_state(state='idle', active=True)
@@ -839,7 +932,6 @@ def update_logo():
         return data, 200
 
 @app.route('/update_gateway', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub', 'gateway'], source='form')
 @require_session_state(state='idle', active=True)
@@ -870,7 +962,6 @@ def update_gateway():
         return data, 200
 
 @app.route('/remove_file', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub', 'cid'], source='form')
 @require_session_state(state='idle', active=True)
@@ -883,117 +974,92 @@ def remove_file():
         return ipfs_response
 
 @app.route('/tokenize_file', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub', 'cid', 'allocation'], source='form')
 @require_session_state(state='idle', active=True)
 @require_token_verification('client_pub', 'token', source='form')
 def tokenize_file():
-    file_data = PINTHEON.file_data_from_cid(request.form['cid'])
-    if len(file_data['ContractID']) > 0:
+    cid = request.form['cid']
+    try:
+        allocation = int(request.form['allocation'])
+    except ValueError:
+        return jsonify({'error': 'Allocation must be a whole number', 'success': False}), 400
+    if allocation <= 0:
+        return jsonify({'error': 'Allocation must be greater than zero', 'success': False}), 400
+
+    file_data = PINTHEON.file_data_from_cid(cid)
+    if file_data is None:
+        return jsonify({'error': 'File not found', 'success': False}), 400
+
+    contract_id = file_data['ContractID']
+    mint_pending = file_data.get('MintPending', False)
+    if len(contract_id) > 0 and not mint_pending:
         return jsonify({'error': 'File already tokenized', 'success': False}), 400
-    else:
-        contract_result = PINTHEON.deploy_ipfs_token(file_data['Name'], request.form['cid'], file_data['Name'], PINTHEON.url_host)
-        print(contract_result)
-        if isinstance(contract_result, dict) and not contract_result.get('success', True):
-            data = PINTHEON.get_dashboard_data() or {}
-            data['transaction_data'] = None
-            data['error'] = contract_result.get('error', 'Contract deployment failed')
-            data['success'] = False
-            return jsonify(data), 400
-        contract_id = contract_result['address'] if isinstance(contract_result, dict) else contract_result
-        PINTHEON.update_file_contract_id(request.form['cid'], contract_id)
-        transaction_result = PINTHEON.ipfs_custodial_mint(request.form['cid'], contract_id, int(request.form['allocation']))
+
+    if len(contract_id) == 0:
+        contract_result = PINTHEON.deploy_ipfs_token(file_data['Name'], cid, file_data['Name'], PINTHEON.url_host)
+        if not contract_result.get('success'):
+            return _transaction_response(contract_result, 'Contract deployment failed')
+        contract_id = contract_result['address']
+        # Recorded before minting so a failed mint can be retried against the
+        # same contract instead of deploying a second one.
+        PINTHEON.update_file_contract_id(cid, contract_id, mint_pending=True)
+    elif PINTHEON.file_mint_landed(cid, contract_id):
+        # An earlier mint timed out here but did reach the ledger.
         data = PINTHEON.get_dashboard_data() or {}
-        # Always return the original transaction structure
-        if isinstance(transaction_result, dict) and 'tx' in transaction_result:
-            data['transaction_data'] = transaction_result['tx']
-        else:
-            data['transaction_data'] = transaction_result
-        if isinstance(transaction_result, dict) and not transaction_result.get('success', True):
-            data['error'] = transaction_result.get('error', 'Minting failed')
-            data['success'] = False
-            return jsonify(data), 400
         data['success'] = True
         return jsonify(data)
 
+    result = PINTHEON.ipfs_custodial_mint(cid, contract_id, allocation)
+    if result.get('success'):
+        PINTHEON.set_file_mint_pending(cid, False)
+    return _transaction_response(result, 'Minting failed')
+
 @app.route('/send_file_token', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub', 'cid', 'amount', 'to_address'], source='form')
 @require_session_state(state='idle', active=True)
 @require_token_verification('client_pub', 'token', source='form')
 def send_file_token():
     file_data = PINTHEON.file_data_from_cid(request.form['cid'])
-    amount = int(request.form['amount'])
-    if amount > 0 and len(file_data['ContractID']) > 0:
-        transaction_result = PINTHEON.ipfs_token_send(request.form['cid'], file_data['ContractID'], request.form['to_address'], amount)
-        data = PINTHEON.get_dashboard_data() or {}
-        # Always return the original transaction structure
-        if isinstance(transaction_result, dict) and 'tx' in transaction_result:
-            data['transaction_data'] = transaction_result['tx']
-        else:
-            data['transaction_data'] = transaction_result
-        if isinstance(transaction_result, dict) and not transaction_result.get('success', True):
-            data['error'] = transaction_result.get('error', 'Token send failed')
-            data['success'] = False
-            return jsonify(data), 400
-        data['success'] = True
-        return jsonify(data)
+    try:
+        amount = int(request.form['amount'])
+    except ValueError:
+        return jsonify({'error': 'Amount must be a whole number', 'success': False}), 400
+    if file_data is None or amount <= 0 or len(file_data['ContractID']) == 0:
+        return jsonify({'error': 'Nothing to send: check the amount and that the file is tokenized', 'success': False}), 400
+    result = PINTHEON.ipfs_token_send(request.form['cid'], file_data['ContractID'], request.form['to_address'], amount)
+    return _transaction_response(result, 'Token send failed')
 
 @app.route('/send_token', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['name', 'token_id', 'client_pub', 'token', 'amount', 'to_address'], source='form')
 @require_session_state(state='idle', active=True)
 @require_token_verification('client_pub', 'token', source='form')
 def send_token():
-    amount = int(request.form['amount'])
-    if amount > 0:
-        transaction_result = PINTHEON.token_send(request.form['token_id'], request.form['to_address'], amount)
-        data = PINTHEON.get_dashboard_data() or {}
-        # Always return the original transaction structure
-        if isinstance(transaction_result, dict) and 'tx' in transaction_result:
-            data['transaction_data'] = transaction_result['tx']
-        else:
-            data['transaction_data'] = transaction_result
-        if isinstance(transaction_result, dict) and not transaction_result.get('success', True):
-            data['error'] = transaction_result.get('error', 'Token send failed')
-            data['success'] = False
-            return jsonify(data), 400
-        data['success'] = True
-        return jsonify(data)
+    try:
+        amount = int(request.form['amount'])
+    except ValueError:
+        return jsonify({'error': 'Amount must be a whole number', 'success': False}), 400
+    if amount <= 0:
+        return jsonify({'error': 'Amount must be greater than zero', 'success': False}), 400
+    result = PINTHEON.token_send(request.form['token_id'], request.form['to_address'], amount)
+    return _transaction_response(result, 'Token send failed')
 
 @app.route('/publish_file', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['name', 'cid', 'client_pub', 'token', 'encrypted', 'receiver_pub'], source='form')
 @require_session_state(state='idle', active=True)
 @require_token_verification('client_pub', 'token', source='form')
 def publish_file():
-    encrypted = request.form['encrypted']
     cid = request.form['cid']
-    data = None
-    if encrypted == 'true':
-        receiver_pub = request.form['receiver_pub']
-        transaction_result = PINTHEON.publish_encrypted_file(receiver_pub, cid)
+    if request.form['encrypted'] == 'true':
+        result = PINTHEON.publish_encrypted_file(request.form['receiver_pub'], cid)
     else:
-        transaction_result = PINTHEON.publish_file(cid)
-    data = PINTHEON.get_dashboard_data() or {}
-    # Always return the original transaction structure
-    if isinstance(transaction_result, dict) and 'transaction' in transaction_result:
-        data['transaction_data'] = transaction_result['transaction']
-    else:
-        data['transaction_data'] = transaction_result
-    if isinstance(transaction_result, dict) and not transaction_result.get('successful', True):
-        data['error'] = transaction_result.get('error', 'Publish failed')
-        data['success'] = False
-        return jsonify(data), 400
-    data['success'] = True
-    return jsonify(data)
+        result = PINTHEON.publish_file(cid)
+    return _transaction_response(result, 'Publish failed')
 
 @app.route('/add_to_namespace', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub', 'cid'], source='form')
 @require_session_state(state='idle', active=True)
@@ -1004,12 +1070,11 @@ def add_to_namespace():
     else:
         ipfs_response = PINTHEON.add_cid_to_ipns(request.form['cid'])
     if ipfs_response is None:
-        return jsonify({'error': 'File not removed'}), 400
+        return jsonify({'error': 'Could not publish to IPNS'}), 400
     else:
         return ipfs_response
 
 @app.route('/add_access_token', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub', 'name', 'stellar_25519_pub', 'timestamped', 'timestamp'], source='form')
 @require_session_state(state='idle', active=True)
@@ -1032,7 +1097,6 @@ def add_access_token():
         return jsonify({'access_token': token}), 200
 
 @app.route('/remove_access_token', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub', 'stellar_25519_pub'], source='form')
 @require_session_state(state='idle', active=True)
@@ -1047,7 +1111,6 @@ def remove_access_token():
         return data, 200
 
 @app.route('/dashboard_data', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub'], source='form')
 @require_session_state(state='idle', active=True)
@@ -1060,7 +1123,6 @@ def dashboard_data():
         return data, 200
 
 @app.route('/update_file_ipns_hashes', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub'], source='form')
 @require_session_state(state='idle', active=True)
@@ -1076,7 +1138,6 @@ def update_file_ipns_hashes():
         return data, 200
 
 @app.route('/update_theme', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub', 'theme'], source='json')
 @require_session_state(state='idle', active=True)
@@ -1093,7 +1154,6 @@ def update_theme():
     
 
 @app.route('/update_homepage_type', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub', 'homepage_type'], source='json')
 @require_session_state(state='idle', active=True)
@@ -1110,7 +1170,6 @@ def update_homepage_type():
         return data, 200
     
 @app.route('/update_homepage_hash', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub', 'hash'], source='json')
 @require_session_state(state='idle', active=True)
@@ -1127,7 +1186,6 @@ def update_homepage_hash():
         return data, 200
     
 @app.route('/hash_is_html', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub', 'hash'], source='json')
 @require_session_state(state='idle', active=True)
@@ -1142,7 +1200,6 @@ def hash_is_html():
         return jsonify({'success': True, 'message': 'File is html.'})
 
 @app.route('/update_bg_img', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub'], source='form')
 @require_session_state(state='idle', active=True)
@@ -1173,7 +1230,6 @@ def update_bg_img():
         return data, 200
 
 @app.route('/remove_bg_img', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub'], source='form')
 @require_session_state(state='idle', active=True)
@@ -1189,7 +1245,6 @@ def remove_bg_img():
         return data, 200
 
 @app.route('/upload_homepage', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub'], source='form')
 @require_session_state(state='idle', active=True)
@@ -1256,7 +1311,6 @@ def upload_homepage():
         return jsonify({'error': f'Error processing file: {str(e)}'}), 400
 
 @app.route('/remove_homepage', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub'], source='form')
 @require_session_state(state='idle', active=True)
@@ -1272,7 +1326,6 @@ def remove_homepage():
         return jsonify({'error': f'Error removing homepage: {str(e)}'}), 400
 
 @app.route('/homepage_status', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub'], source='form')
 @require_session_state(state='idle', active=True)
@@ -1341,46 +1394,29 @@ def api_upload_homepage():
         return jsonify({'error': f'Error processing file: {str(e)}'}), 400
 
 @app.route('/create_pin', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub', 'cid', 'filename', 'offer_price', 'pin_qty'], source='form')
 @require_session_state(state='idle', active=True)
 @require_token_verification('client_pub', 'token', source='form')
 def create_pin():
-    cid = request.form['cid']
-    filename = request.form['filename']
-    offer_price = int(request.form['offer_price'])
-    pin_qty = int(request.form['pin_qty'])
-    transaction_result = PINTHEON.create_pin_request(cid, filename, offer_price, pin_qty)
-    data = PINTHEON.get_dashboard_data() or {}
-    data['transaction_data'] = transaction_result
-    if not transaction_result.get('successful', False):
-        data['error'] = transaction_result.get('error', 'Pin creation failed')
-        data['success'] = False
-        return jsonify(data), 400
-    data['success'] = True
-    return jsonify(data)
+    try:
+        offer_price = int(request.form['offer_price'])
+        pin_qty = int(request.form['pin_qty'])
+    except ValueError:
+        return jsonify({'error': 'Offer price and pin quantity must be whole numbers', 'success': False}), 400
+    result = PINTHEON.create_pin_request(request.form['cid'], request.form['filename'], offer_price, pin_qty)
+    return _transaction_response(result, 'Pin creation failed')
 
 @app.route('/cancel_pin', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub', 'cid'], source='form')
 @require_session_state(state='idle', active=True)
 @require_token_verification('client_pub', 'token', source='form')
 def cancel_pin():
-    cid = request.form['cid']
-    transaction_result = PINTHEON.cancel_pin_request(cid)
-    data = PINTHEON.get_dashboard_data() or {}
-    data['transaction_data'] = transaction_result
-    if not transaction_result.get('successful', False):
-        data['error'] = transaction_result.get('error', 'Pin cancellation failed')
-        data['success'] = False
-        return jsonify(data), 400
-    data['success'] = True
-    return jsonify(data)
+    result = PINTHEON.cancel_pin_request(request.form['cid'])
+    return _transaction_response(result, 'Pin cancellation failed')
 
 @app.route('/refresh_pin_status', methods=['POST'])
-@cross_origin()
 @require_local_access
 @require_fields(['token', 'client_pub', 'cid'], source='form')
 @require_session_state(state='idle', active=True)
@@ -1393,7 +1429,6 @@ def refresh_pin_status():
     return jsonify({'success': True, 'file_data': file_data})
 
 @app.route('/pin_service_info', methods=['GET'])
-@cross_origin()
 @require_local_access
 def pin_service_info():
     info = PINTHEON.get_pin_service_info()
@@ -1414,18 +1449,17 @@ def api_pinned_files():
     return jsonify(PINTHEON.get_pinned_files_data())
 
 
-@app.route('/api/heartbeat', methods=['GET'])
-@cross_origin()
+@app.route('/api/heartbeat', methods=['POST'])
 @require_local_access
+@require_fields(['token', 'client_pub'], source='form')
+@require_session_state(state='idle', active=True)
+@require_token_verification('client_pub', 'token', source='form')
 def api_heartbeat():
-    if PINTHEON.logged_in and PINTHEON.session_active:
-        PINTHEON.update_xlm_balance()
-        PINTHEON.update_opus_balance()
-        data = PINTHEON.get_dashboard_data()
-        if data != None:
-            return data, 200
-        else:
-            return jsonify({'status': 'ok'}), 200
+    PINTHEON.update_xlm_balance()
+    PINTHEON.update_opus_balance()
+    data = PINTHEON.get_dashboard_data()
+    if data != None:
+        return data, 200
     else:
         return jsonify({'status': 'ok'}), 200
         

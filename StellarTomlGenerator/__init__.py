@@ -83,6 +83,32 @@ class StellarTomlGenerator:
                     data['ACCOUNTS'].append(acc)
         self._write_toml_with_spacing(data)
 
+    def sync(self, documentation, version, network_passphrase, accounts):
+        """Bring the file in line with what the node knows about itself while
+        keeping everything else in it (currencies, subscriber directories, an
+        uploaded organisation block)."""
+        if os.path.exists(self.file_path):
+            with open(self.file_path, 'r') as f:
+                data = toml.load(f)
+        else:
+            data = {}
+        current = data.get('DOCUMENTATION') or {}
+        if current.get('ORG_NAME') in (None, '', 'Undefined'):
+            current = {k: v for k, v in documentation.items() if v is not None}
+        data['DOCUMENTATION'] = current
+        data['VERSION'] = data.get('VERSION') or version
+        data['NETWORK_PASSPHRASE'] = network_passphrase
+        merged = list(data.get('ACCOUNTS') or [])
+        for account in accounts or []:
+            if account not in merged:
+                merged.append(account)
+        data['ACCOUNTS'] = merged
+        self._write_toml_with_spacing(data)
+        self.documentation = current
+        self.version = data['VERSION']
+        self.network_passphrase = network_passphrase
+        self.accounts = merged
+
     def new_currency(self, code, name, issuer, display_decimals, desc, image, conditions, is_asset_anchored=False):
         currency_entry = {
             'code': code,

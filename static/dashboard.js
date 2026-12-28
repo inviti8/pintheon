@@ -20,6 +20,36 @@ window.dash.updateDashData = async function (data){
     });
 };
 
+// Rendering helpers. File names, CIDs and other node data can come from API
+// uploads, so they are only ever passed to handlers as values and written as
+// text. Never build HTML or handler source by concatenating them.
+function _icon(name, className, color){
+    const el = document.createElement('ons-icon');
+    el.setAttribute('icon', name);
+    if(className){ el.className = className; };
+    if(color){ el.style.color = color; };
+    return el;
+};
+
+function _actionButton(id, iconName, label, handler, opts = {}){
+    const btn = document.createElement('ons-button');
+    btn.id = id;
+    btn.className = 'scale-on-hover center-both';
+    btn.setAttribute('modifier', 'outline');
+    if(opts.disabled){ btn.setAttribute('disabled', ''); };
+    btn.appendChild(_icon(iconName, null, opts.iconColor));
+    btn.appendChild(document.createTextNode(label));
+    if(handler){ btn.onclick = handler; };
+    return btn;
+};
+
+function _option(value){
+    const opt = document.createElement('option');
+    opt.value = value;
+    opt.textContent = value;
+    return opt;
+};
+
 function _getSessionData(){
     let token = window.constants.SESSION_TOKEN;
     let pub = window.constants.CLIENT_PUBLIC_KEY;
@@ -128,7 +158,12 @@ function startHeartbeat() {
 
     setInterval(() => {
         if(window.dash.AUTHORIZED){
-            fetch('/api/heartbeat', { method: 'GET' })
+            const session = _getSessionData();
+            const formData = new FormData();
+            formData.append('token', session.token.serialize());
+            formData.append('client_pub', session.pub);
+
+            fetch('/api/heartbeat', { method: 'POST', body: formData })
             .then(res => {
                 if (!res.ok) throw new Error('Server error');
                 missed = 0; // Reset on success
@@ -425,13 +460,13 @@ const upload_file = async (file, id=undefined) => {
         if(tgl != undefined && tgl.checked){
             const key_input = document.querySelector('#'+id+'-key-input');
             formData.append('encrypted', tgl.checked);
-            formData.append('reciever_pub', key_input.value);
+            formData.append('receiver_pub', key_input.value);
             if(key_input.value.length==0){
                 upload=false;
             };
         }else{
             formData.append('encrypted', false);
-            formData.append('reciever_pub', "");
+            formData.append('receiver_pub', "");
         }
 
         // Add directory selection
@@ -573,7 +608,7 @@ const publish_file = async (name, cid, encrypted, reciever_pub) => {
     formData.append('name', name);
     formData.append('cid', cid);
     formData.append('encrypted', encrypted);
-    formData.append('reciever_pub', reciever_pub);
+    formData.append('receiver_pub', reciever_pub);
 
     await window.fn.publishFile(formData, '/publish_file', transaction_sent, 'POST', 'publish-file-dialog');
 };
@@ -648,9 +683,10 @@ const gateway_updated = (node_data) => {
 
 const update_theme = async (theme) => {
 
+    const session = _getSessionData();
     const body = {
-        'token': window.constants.SESSION_TOKEN.serialize(),
-        'client_pub': window.constants.CLIENT_PUBLIC_KEY,
+        'token': session.token.serialize(),
+        'client_pub': session.pub,
         'theme': theme,
     };
         
@@ -669,9 +705,10 @@ const theme_updated = (data) => {
 
 const update_homepage_type = async (homepage_type) => {
 
+    const session = _getSessionData();
     const body = {
-        'token': window.constants.SESSION_TOKEN.serialize(),
-        'client_pub': window.constants.CLIENT_PUBLIC_KEY,
+        'token': session.token.serialize(),
+        'client_pub': session.pub,
         'homepage_type': homepage_type,
     };
         
@@ -991,8 +1028,8 @@ document.addEventListener('init', function(event) {
     window.rndr.nodeInfo = function(repo_size, storage_max, percentage){
 
         let _updateElem = function(clone, elem, repo_size, storage_max, percentage){
-            clone.querySelector('#'+elem+'-repo-size').innerHTML = " "+repo_size+" mb";
-            clone.querySelector('#'+elem+'-storage-max').innerHTML= " "+storage_max+" mb";
+            clone.querySelector('#'+elem+'-repo-size').textContent = " "+repo_size+" mb";
+            clone.querySelector('#'+elem+'-storage-max').textContent = " "+storage_max+" mb";
             clone.querySelector('#'+elem+'-repo-graph').setAttribute('value', percentage);
         }
 
@@ -1013,12 +1050,12 @@ document.addEventListener('init', function(event) {
             clone.querySelector('#token-list-item-icon').src = logo;
             clone.querySelector('#token-list-item-name').textContent = name;
             clone.querySelector('#token-list-item-balance').textContent = balance;
-            clone.querySelector('#token-list-item-send').setAttribute('onclick', 'send_token_prompt("' + name + '","' + tokenId + '","' + logo + '")');
+            clone.querySelector('#token-list-item-send').onclick = () => send_token_prompt(name, tokenId, logo);
             
             if(name == 'xlm'){
-                clone.querySelector('#token-list-item-recieve').setAttribute('onclick', 'recieve_token_prompt("/static/stellar_wallet_qr.png", "' + address + '")');
+                clone.querySelector('#token-list-item-recieve').onclick = () => recieve_token_prompt('/static/stellar_wallet_qr.png', address);
             }else if(name == 'opus'){
-                clone.querySelector('#token-list-item-recieve').setAttribute('onclick', 'recieve_token_prompt("/static/opus_wallet_qr.png", "' + address + '")');
+                clone.querySelector('#token-list-item-recieve').onclick = () => recieve_token_prompt('/static/opus_wallet_qr.png', address);
             };
 
         }
@@ -1050,7 +1087,7 @@ document.addEventListener('init', function(event) {
             let cid = fileList[i]['CID']
             let balance = fileList[i]['Balance']
             let encrypted = fileList[i]['Encrypted']
-            let reciever_pub = fileList[i]['RecieverPub']
+            let reciever_pub = fileList[i]['ReceiverPub']
             let directory = fileList[i]['Directory'] || '/';
             let ipnsHash = fileList[i]['IPNSHash'] || null;
             let pinned = fileList[i]['Pinned'] || false;
@@ -1114,42 +1151,46 @@ document.addEventListener('init', function(event) {
             // Use IPNS URL for the main link if available, otherwise IPFS URL
             clone.querySelector('.file_url').href = displayUrl;
             clone.querySelector('.file_url').textContent = displayHash;
-            clone.querySelector('.file-remove').setAttribute('onclick', 'remove_file("' + cid + '")');
-            clone.querySelector('#copy-hash-url').setAttribute('onclick', 'copy_file_url("' + cid + '")');
-            clone.querySelector('#copy-file-url').setAttribute('onclick', 'copy_file_url("' + fileUrl + '")');
+            clone.querySelector('.file-remove').onclick = () => remove_file(cid);
+            clone.querySelector('#copy-hash-url').onclick = () => copy_file_url(cid);
+            clone.querySelector('#copy-file-url').onclick = () => copy_file_url(fileUrl);
             // Show and configure IPNS copy button if IPNS hash is available
             if (ipnsUrl) {
                 clone.querySelector('#copy-ipns-url').style.display = '';
-                clone.querySelector('#copy-ipns-url').setAttribute('onclick', 'copy_file_url("' + ipnsUrl + '")');
+                clone.querySelector('#copy-ipns-url').onclick = () => copy_file_url(ipnsUrl);
             }
-            if (fileList[i]['IsLogo'] == true){clone.querySelector('.special_icon').insertAdjacentHTML('beforeend','<ons-icon class="right" icon="fa-star"></ons-icon>');};
-            if (fileList[i]['IsBgImg'] == true){clone.querySelector('.special_icon').insertAdjacentHTML('beforeend','<ons-icon class="right" icon="fa-photo"></ons-icon>');};
+            const specialIcons = clone.querySelector('.special_icon');
+            const tokenButtons = clone.querySelector('#file-list-items-token-buttons');
+            // a contract whose mint has not gone through yet can still be (re)tokenized
+            const tokenized = fileList[i]['ContractID'].length > 0 && !fileList[i]['MintPending'];
+
+            if (fileList[i]['IsLogo'] == true){ specialIcons.appendChild(_icon('fa-star', 'right')); };
+            if (fileList[i]['IsBgImg'] == true){ specialIcons.appendChild(_icon('fa-photo', 'right')); };
             if (pinned && pinsRemaining === 0){
-                clone.querySelector('.special_icon').insertAdjacentHTML('beforeend','<ons-icon class="right" icon="fa-thumb-tack" style="color: #4CAF50;"></ons-icon>');
+                specialIcons.appendChild(_icon('fa-thumb-tack', 'right', '#4CAF50'));
             } else if (pinned){
-                clone.querySelector('.special_icon').insertAdjacentHTML('beforeend','<ons-icon class="right" icon="fa-thumb-tack"></ons-icon>');
+                specialIcons.appendChild(_icon('fa-thumb-tack', 'right'));
             }
-            if(fileList[i]['ContractID'].length > 0){
-                clone.querySelector('.special_icon').insertAdjacentHTML('beforeend','<ons-icon class="right" icon="fa-diamond"></ons-icon>');
-                clone.querySelector('#file-list-items-token-buttons').insertAdjacentHTML('beforeend','<ons-button id="send-button" class="scale-on-hover center-both" modifier="outline" onclick="send_file_token_prompt( '+"'"+fileName+"'"+','+"'"+cid+"'"+', '+"'"+icon+"'"+' )"><ons-icon icon="fa-paper-plane"></ons-icon>_send</ons-button>');
+            if(tokenized){
+                specialIcons.appendChild(_icon('fa-diamond', 'right'));
             }else{
-                clone.querySelector('#file-list-items-token-buttons').insertAdjacentHTML('beforeend','<ons-button id="tokenize-button" class="scale-on-hover center-both" modifier="outline" onclick="tokenize_file_prompt( '+"'"+fileName+"'"+','+"'"+cid+"'"+' )"><ons-icon icon="fa-diamond"></ons-icon>_tokenize</ons-button>');
-                clone.querySelector('#file-list-items-token-buttons').insertAdjacentHTML('beforeend','<ons-button id="send-button" class="scale-on-hover center-both" modifier="outline" onclick="send_file_token_prompt( '+"'"+fileName+"'"+','+"'"+cid+"'"+', '+"'"+icon+"'"+' )" disabled><ons-icon icon="fa-paper-plane"></ons-icon>_send</ons-button>');
+                tokenButtons.appendChild(_actionButton('tokenize-button', 'fa-diamond', '_tokenize', () => tokenize_file_prompt(fileName, cid)));
             }
+            tokenButtons.appendChild(_actionButton('send-button', 'fa-paper-plane', '_send', () => send_file_token_prompt(fileName, cid, icon), { disabled: !tokenized }));
 
             if(fileList[i]['Encrypted'] == "true"){
-                clone.querySelector('#file-list-items-token-buttons').insertAdjacentHTML('beforeend','<ons-button id="publish-button" class="scale-on-hover center-both" modifier="outline" onclick="publish_file_token_prompt( '+"'"+fileName+"'"+','+"'"+cid+"'"+', '+"'"+icon+"'"+', '+true+', '+"'"+reciever_pub+"'"+', )" ><ons-icon icon="fa-bolt"></ons-icon>_publish</ons-button>');
+                tokenButtons.appendChild(_actionButton('publish-button', 'fa-bolt', '_publish', () => publish_file_token_prompt(fileName, cid, icon, true, reciever_pub)));
             }else{
-                clone.querySelector('#file-list-items-token-buttons').insertAdjacentHTML('beforeend','<ons-button id="publish-button" class="scale-on-hover center-both" modifier="outline" onclick="publish_file_token_prompt( '+"'"+fileName+"'"+','+"'"+cid+"'"+', '+"'"+icon+"'"+', '+false+' )" ><ons-icon icon="fa-bolt"></ons-icon>_publish</ons-button>');
+                tokenButtons.appendChild(_actionButton('publish-button', 'fa-bolt', '_publish', () => publish_file_token_prompt(fileName, cid, icon, false)));
             };
 
             // Pin button
             if (!pinned) {
-                clone.querySelector('#file-list-items-token-buttons').insertAdjacentHTML('beforeend','<ons-button id="pin-button" class="scale-on-hover center-both" modifier="outline" onclick="pin_file_prompt( '+"'"+fileName+"'"+','+"'"+cid+"'"+', '+"'"+icon+"'"+')" ><ons-icon icon="fa-thumb-tack"></ons-icon>_pin</ons-button>');
+                tokenButtons.appendChild(_actionButton('pin-button', 'fa-thumb-tack', '_pin', () => pin_file_prompt(fileName, cid, icon)));
             } else if (pinsRemaining > 0) {
-                clone.querySelector('#file-list-items-token-buttons').insertAdjacentHTML('beforeend','<ons-button id="cancel-pin-button" class="scale-on-hover center-both" modifier="outline" onclick="cancel_pin( '+"'"+cid+"'"+')" ><ons-icon icon="fa-times"></ons-icon>_cancel pin</ons-button>');
+                tokenButtons.appendChild(_actionButton('cancel-pin-button', 'fa-times', '_cancel pin', () => cancel_pin(cid)));
             } else {
-                clone.querySelector('#file-list-items-token-buttons').insertAdjacentHTML('beforeend','<ons-button id="pinned-label" class="scale-on-hover center-both" modifier="outline" disabled><ons-icon icon="fa-thumb-tack" style="color: #4CAF50;"></ons-icon>_pinned</ons-button>');
+                tokenButtons.appendChild(_actionButton('pinned-label', 'fa-thumb-tack', '_pinned', null, { disabled: true, iconColor: '#4CAF50' }));
             }
         }
 
@@ -1275,7 +1316,7 @@ document.addEventListener('init', function(event) {
         let _updateElem = function(clone, elem, selected_theme, themes, bg_img){
             let sel = clone.querySelector('#'+elem+'-select');
             for (let i = 0; i < themes.length; i++) {
-                sel.firstChild.insertAdjacentHTML('beforeend', '<option value="'+themes[i]+'">'+themes[i]+'</option>')
+                sel.firstChild.appendChild(_option(themes[i]));
             }
             sel.setAttribute('select-id', themes[selected_theme]);
             sel.value = themes[selected_theme];
@@ -1303,7 +1344,7 @@ document.addEventListener('init', function(event) {
             let hash_input = clone.querySelector('#'+elem+'-ipfs-hash-input');
             
             for (let i = 0; i < types.length; i++) {
-                sel.firstChild.insertAdjacentHTML('beforeend', '<option value="'+types[i]+'">'+types[i]+'</option>')
+                sel.firstChild.appendChild(_option(types[i]));
 
                 if(selected_type == 0){
                     upload.style.display = 'none';
@@ -1330,7 +1371,7 @@ document.addEventListener('init', function(event) {
         let _updateElem = function(clone, i, peerList){
             clone.querySelector('ons-input').setAttribute('id', 'remove-multiaddress-' + i);
             clone.querySelector('ons-input').setAttribute('value', peerList[i]);
-            clone.querySelector('ons-button').setAttribute('onclick', 'fn.bootstrapPeer("' + i + '")');
+            clone.querySelector('ons-button').onclick = () => fn.bootstrapPeer(String(i));
         }
 
         window.rndr.RENDER_LIST('peer-list-items', peerList, _updateElem, peerList);
@@ -1343,7 +1384,8 @@ document.addEventListener('init', function(event) {
                 return;
             clone.querySelector('#access-token-name').textContent = tokenList[i]['name']
             clone.querySelector('#access-token-pub').textContent = tokenList[i]['pub']
-            clone.querySelector('#access-token-remove').setAttribute('onclick', 'remove_access_token("' + tokenList[i]['pub'] + '")');
+            const tokenPub = tokenList[i]['pub'];
+            clone.querySelector('#access-token-remove').onclick = () => remove_access_token(tokenPub);
         }
 
         window.rndr.RENDER_LIST('access-token-list-items', tokenList, _updateElem, tokenList);
@@ -1356,7 +1398,7 @@ document.addEventListener('init', function(event) {
         console.log('window.dash:')
         console.log(window.dash)
 
-        document.querySelector('ons-toolbar .center').innerHTML = window.dash.data.name;
+        document.querySelector('ons-toolbar .center').textContent = window.dash.data.name;
         window.rndr.nodeCardHeader(window.dash.data.logo, window.dash.data.name, window.dash.data.descriptor);
         window.rndr.nodeInfo(window.dash.data.repo.RepoSize, window.dash.data.repo.StorageMax, window.dash.data.repo.usedPercentage);
         window.rndr.tokenInfo(window.dash.data.token_info, window.dash.data.address);
@@ -2236,14 +2278,4 @@ window.fn.pushPage = function(page, node_data, callback = null, ...args) {
             callback(...args);
         }
     });
-};
-
-window.onbeforeunload = function() {
-    const session = _getSessionData();
-    const data = new FormData();
-    data.append('token', session.token.serialize());
-    data.append('client_pub', session.pub);
-
-    // Use sendBeacon for logout
-    navigator.sendBeacon('/deauthorize', data);
 };
