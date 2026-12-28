@@ -7,7 +7,7 @@ const fileUrl = (dash, file) => {
     return window.location.protocol + '//' + host + '/ipfs/' + file.CID;
 };
 
-const directoriesOf = (dash) => (dash.directory_list || []).map((d) => d.Name).filter(Boolean);
+const directoriesOf = (dash) => (dash.directory_list || []).map((d) => d.name).filter(Boolean);
 
 const UploadDialog = ({ dash, onDone, onClose }) => {
     const [file, setFile] = useState(null);

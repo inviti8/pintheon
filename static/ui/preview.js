@@ -28,7 +28,7 @@ const state = {
         { Name: 'opus', TokenId: 'OPUS', Balance: 3 },
     ],
     access_tokens: [{ name: 'Glasswing', pub: id('G'), timestamped: false }],
-    directory_list: [{ Name: 'photos' }],
+    directory_list: [{ name: 'photos', path: '/photos', ipns_hash: null, cid: id('Qm'), file_count: 1 }],
     file_list: [
         file('welcome.html', 'text/html', 2048),
         file('harbour.jpg', 'image/jpeg', 3482112, { Directory: '/photos', Pinned: true, PinSlotId: 0, PinQty: 5, PinsRemaining: 2, PinOfferPrice: 1000000 }),
@@ -65,8 +65,8 @@ const ANSWERS = {
     },
     '/remove_file': (f) => { state.file_list = state.file_list.filter((x) => x.CID !== f.cid); return dash().file_list; },
     '/create_directory': (f) => {
-        if (state.directory_list.some((d) => d.Name === f.name)) throw new ApiError('Failed to create directory', 400, null);
-        state.directory_list.push({ Name: f.name });
+        if (state.directory_list.some((d) => d.name === f.name)) throw new ApiError('Failed to create directory', 400, null);
+        state.directory_list.push({ name: f.name, path: '/' + f.name, ipns_hash: null, cid: id('Qm'), file_count: 0 });
         return { success: true, directories: dash().directory_list };
     },
 

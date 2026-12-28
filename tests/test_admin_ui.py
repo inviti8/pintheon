@@ -107,3 +107,17 @@ def test_theme_is_chosen_from_the_known_list_and_applied_to_the_page(machine, ne
     finally:
         del machine.update_customization
         machine.theme = 0
+
+
+def test_admin_page_keeps_a_chosen_logo_and_replaces_a_file_path(machine, new_browser):
+    browser = new_browser()
+    try:
+        machine.logo_url = '/home/pintheon/static/hvym_logo.png'
+        browser.get('/admin')
+        assert machine.logo_url.startswith('/static/')
+
+        machine.logo_url = 'https://node.example.org/ipfs/QmLogo'
+        browser.get('/admin')
+        assert machine.logo_url == 'https://node.example.org/ipfs/QmLogo'
+    finally:
+        machine.logo_url = None

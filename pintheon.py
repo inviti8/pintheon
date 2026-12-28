@@ -556,7 +556,9 @@ def admin():
     print(PINTHEON.soroban_online())
     print('-----------------------------------')
 
-    if not PINTHEON.logo_url:
+    # Keep a logo the owner chose; anything else (nothing yet, or the file path
+    # older setups stored) falls back to the built-in one.
+    if not str(PINTHEON.logo_url or '').startswith(('http://', 'https://', '/static/')):
         PINTHEON.logo_url = url_for('static', filename='pintheon_logo.png')
     PINTHEON.stellar_logo_url = url_for('static', filename='stellar_logo.png')
     stellar_light_logo = url_for('static', filename='stellar_logo_light.png')
@@ -960,7 +962,8 @@ def update_logo():
     file = request.files['file']
     cid = None
     if PINTHEON.file_name_exists(file.filename, file.mimetype):
-        PINTHEON.update_file_as_logo(file.filename)
+        # Already on the node: use that copy.
+        cid = _get_file_cid(file, PINTHEON.update_file_as_logo(file.filename))
     else:
         files = _handle_upload(required=['token', 'client_pub'], request=request, is_logo=True)
         # Check if _handle_upload returned an error tuple
@@ -968,7 +971,8 @@ def update_logo():
             return files
         cid = _get_file_cid(file, files)
     if cid is not None:
-        PINTHEON.logo_url = _ensure_protocol(PINTHEON.url_host)+'/ipfs/'+cid
+        # Files are served by the public gateway, not the admin address.
+        PINTHEON.logo_url = _ensure_protocol(PINTHEON.gateway_host or PINTHEON.url_host)+'/ipfs/'+cid
         PINTHEON.update_node_data()
     data = PINTHEON.get_dashboard_data()
     if data is None:
@@ -985,9 +989,10 @@ def update_gateway():
     host = request.form['gateway']
     PINTHEON.url_host = host
     tx_result = PINTHEON.stellar_set_home_domain(host)
-    if '/ipfs/' in PINTHEON.logo_url:
+    PINTHEON._derive_gateway_host()
+    if '/ipfs/' in (PINTHEON.logo_url or ''):
         cid = PINTHEON.logo_url.split('/ipfs/')[-1]
-        PINTHEON.logo_url = _ensure_protocol(PINTHEON.url_host)+'/ipfs/'+cid
+        PINTHEON.logo_url = _ensure_protocol(PINTHEON.gateway_host or PINTHEON.url_host)+'/ipfs/'+cid
     PINTHEON.update_node_data()
     data = PINTHEON.get_dashboard_data()
 

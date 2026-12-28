@@ -1579,7 +1579,7 @@ class PintheonMachine(object):
 
     @property
     def do_initialize(self):
-        self._update_node_data(os.path.join(self.static_path, 'hvym_logo.png'), self._dirs.appname, self._dirs.appauthor, self.node_contract)
+        self._update_node_data(None, self._dirs.appname, self._dirs.appauthor, self.node_contract)
         self._update_state_data()
         self._update_customization()
         return True
