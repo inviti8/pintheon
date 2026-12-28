@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pintheon</title>
+  <link rel="icon" type="image/x-icon" href="{{ url_for('static', filename='favicon.ico') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='ui/app.css') }}">
+</head>
+<body>
+  <div id="app"></div>
+  <script id="boot" type="application/json">{{ boot | tojson }}</script>
+  <script type="module" src="{{ url_for('static', filename='macaroons_js_bundle.js') }}"></script>
+  <script type="module" src="{{ url_for('static', filename='ui/main.js') }}"></script>
+</body>
+</html>

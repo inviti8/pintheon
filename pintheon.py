@@ -497,6 +497,40 @@ def custom_homepage_static(filename):
     # Otherwise, serve index.html and let the client-side router handle it
     return send_from_directory(CUSTOM_HOMEPAGE_PATH, 'index.html')
 
+# The new admin UI loads only its own scripts and styles: no inline script,
+# nothing from other origins.
+ADMIN_CSP = "; ".join([
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "img-src 'self' data: blob: https: http:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+])
+
+def _admin_next(page, session_data):
+    boot = {
+        'page': page,
+        'logo': url_for('static', filename='pintheon_logo.png'),
+        'network': config.NETWORK,
+        'version': config.VERSION,
+        'session': {
+            'pub': session_data['pub'],
+            'generator_pub': session_data['generator_pub'],
+            'time': str(session_data['time']),
+            'nonce': session_data['nonce'],
+        },
+    }
+    response = make_response(render_template('admin_next.html', boot=boot))
+    response.headers['Content-Security-Policy'] = ADMIN_CSP
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['Referrer-Policy'] = 'no-referrer'
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
 @app.route('/admin')
 def admin():
     # Access check FIRST
@@ -543,6 +577,9 @@ def admin():
     # authenticating with the keystore there takes the session over.
     if PINTHEON.state == 'idle' and PINTHEON.logged_in and not _is_session_browser():
         page = 'authorize'
+    session_data = { 'pub': pub, 'generator_pub': PINTHEON.node_pub, 'time': PINTHEON.session_ends, 'nonce': PINTHEON.session_nonce }
+    if request.args.get('ui') == 'next':
+        return _admin_next(page, session_data)
     js=_load_js(PINTHEON.view_components)
     logo=PINTHEON.logo_url
     customization = PINTHEON.get_customization()
@@ -553,7 +590,6 @@ def admin():
     client_tokens= _load_js('macaroons_js_bundle')
     theme_css = url_for('static', filename=theme+'-theme.css')
     
-    session_data = { 'pub': pub, 'generator_pub': PINTHEON.node_pub, 'time': PINTHEON.session_ends, 'nonce': PINTHEON.session_nonce }
     return render_template(template, page=page, components=components, js=js, logo=logo, bg_img=bg_img, theme_css=theme_css, shared_dialogs=shared_dialogs, shared_dialogs_js=shared_dialogs_js, client_tokens=client_tokens, session_data=session_data)
     
     return _admin()
