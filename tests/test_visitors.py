@@ -218,6 +218,30 @@ def test_which_page_a_path_means(shop, visitor, owner, machine):
     visitor('pass', page='/ipfs/' + OTHER)
 
 
+def test_the_homepage_redirect_keeps_the_visitor_at_the_address_they_came_by(node, machine):
+    machine.homepage_type, machine.homepage_hash = 1, CID
+    machine.file_hash_exists = lambda cid, kind: True
+    machine.port, machine.gateway_host, machine.url_host = 9999, '127.0.0.1:9998', '127.0.0.1:9999'
+    browser = node.app.test_client()
+    try:
+        # Through a tunnel the node cannot know the public name; a relative address needs none.
+        for host in ('node.example', '127.0.0.1:9998', 'localhost'):
+            response = browser.get('/', headers={'Host': host})
+            assert response.status_code == 302 and response.headers['Location'] == '/ipfs/' + CID, host
+        # The admin address serves no files, so from there the gateway is named.
+        response = browser.get('/', headers={'Host': '127.0.0.1:9999'})
+        assert response.headers['Location'] == 'https://127.0.0.1:9998/ipfs/' + CID
+    finally:
+        del machine.file_hash_exists, machine.port, machine.gateway_host
+
+
+def test_being_limited_is_reported_as_json(node):
+    with node.app.test_request_context('/'):
+        from werkzeug.exceptions import TooManyRequests
+        response = node.app.handle_user_exception(TooManyRequests())
+    assert response[1] == 429 and 'error' in response[0].get_json()
+
+
 def test_the_client_script_is_served(node):
     response = node.app.test_client().get('/data/client.js')
     assert response.status_code == 200 and response.mimetype == 'text/javascript'

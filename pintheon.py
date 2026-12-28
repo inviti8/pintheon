@@ -458,6 +458,10 @@ def unauthorized_access(e):
 
 ##ROUTES## 
 
+@app.errorhandler(429)
+def too_many_requests(e):
+    return jsonify({'error': 'Too many requests. Try again later.'}), 429
+
 @app.errorhandler(requests.exceptions.ConnectionError)
 def dependency_unreachable(e):
     # The IPFS daemon or the network did not answer: say so instead of a bare 500.
@@ -505,8 +509,12 @@ def root():
     homepage_type = str(PINTHEON.homepage_type).lower()
     if (homepage_type == '1' or homepage_type == 'ipfs-hash') and PINTHEON.homepage_hash != 'none' and PINTHEON.file_hash_exists(PINTHEON.homepage_hash, 'text/html'):
         print(f"Using IPFS hash: {PINTHEON.homepage_hash}")
-        # Files are served by the public gateway, not the admin address.
-        home = _ensure_protocol(PINTHEON.gateway_host or PINTHEON.url_host)+'/ipfs/'+PINTHEON.homepage_hash
+        # A visitor is already at the public address, whatever name they
+        # reached it by, so send them to the file at that same address. Only
+        # the admin address does not serve files and needs the gateway's name.
+        home = '/ipfs/' + PINTHEON.homepage_hash
+        if request.host.endswith(':' + str(PINTHEON.port)) and (PINTHEON.gateway_host or PINTHEON.url_host):
+            home = _ensure_protocol(PINTHEON.gateway_host or PINTHEON.url_host) + home
         return redirect(home)
     
     # Try to serve from custom_homepage directory if it exists
