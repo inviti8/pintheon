@@ -197,7 +197,7 @@ Found while writing this; both matter before any sheet is opened to visitors.
 - **Every page on a node shares one web origin.** The homepage and every file under `/ipfs/` are, to a browser, the same site. Any HTML file the owner pins can therefore act as any other page on the node, including a linked one. In practice: the owner must treat every HTML file they pin as trusted. Giving each file its own origin is possible in principle (a sub-domain per file) but needs wildcard domains and certificates, which the tunnel does not provide.
 - **The gateway will fetch files it does not hold.** The node's gateway is set to fetch content from the other nodes of the private network on request. So another member could publish a page on their node and have it served from this node's address, as part of this node's site. Before the public stage, the gateway should serve only what the node itself holds. That is a setting in the image.
 
-The admin interface is on a different port, which browsers treat as a different site, so neither weakness reaches it.
+The admin interface is on a different port. To a browser that is a different origin, so a public page's code cannot read the admin page or its answers. It is not a different site, though: cookies would be shared between the two ports. Neither weakness reaches the admin interface today only because it uses no cookies; every admin request is signed with a key held by the admin page. That must stay true.
 
 ## Agents
 

@@ -529,8 +529,8 @@ class DataStore:
         is what a visitor is shown, and a search must not reveal the rest."""
         try:
             limit = max(1, min(int(limit), MAX_PAGE))
-            offset = max(0, int(offset))
-        except (TypeError, ValueError):
+            offset = max(0, min(int(offset), MAX_ROWS * 10))
+        except (TypeError, ValueError, OverflowError):
             raise DataError('The page asked for is not understood.')
         with self._open(database_id) as db:
             sheet = self._sheet(db, sheet_id)
@@ -738,7 +738,7 @@ class DataStore:
                 value = row['values'][str(column['id'])]
                 if isinstance(value, bool):
                     value = 'yes' if value else 'no'
-                elif isinstance(value, str) and value[:1] in ('=', '+', '-', '@') and column['type'] in ('text', 'longtext', 'choice'):
+                elif isinstance(value, str) and value[:1] in ('=', '+', '-', '@', '\t', '\r') and column['type'] in ('text', 'longtext', 'choice'):
                     # Stops a spreadsheet program running a cell as a formula.
                     value = "'" + value
                 cells.append('' if value is None else value)

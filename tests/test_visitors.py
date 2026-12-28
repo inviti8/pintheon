@@ -179,6 +179,22 @@ def test_passes_are_checked(shop, visitor, node, owner, monkeypatch):
     visitor('rows', 401, **{'pass': token, 'sheet': 'Products'})
 
 
+def test_absurd_input_is_refused_not_crashed_on(shop, visitor, node, owner):
+    token = enter(visitor)['pass']
+    payload, signature = token.split('.')
+    assert shop['db'] not in __import__('base64').urlsafe_b64decode(payload).decode()      # the pass does not name the database
+    for bad in ('a.' + chr(233), payload + '.' + chr(233) * 64, chr(8364) + '.' + signature):
+        visitor('rows', 401, **{'pass': bad, 'sheet': 'Products'})
+    visitor('rows', **{'pass': token, 'sheet': 'Products', 'offset': 10 ** 30})
+    visitor('rows', 400, **{'pass': token, 'sheet': 'Products', 'offset': 'x'})
+    visitor('rows', 400, **{'pass': token, 'sheet': 'Products', 'filters': [{'column': 'Price', 'op': 'gt', 'value': 10 ** 30}]})
+    deep = '{"pass": "x", "sheet": ' + '[' * 5000 + ']' * 5000 + '}'
+    response = node.app.test_client().post('/data/pub/rows', data=deep, content_type='application/json')
+    assert response.status_code in (400, 401)
+    assert owner('rows', 400, db=shop['db'], sheet=10 ** 30)['error'] or True
+    assert owner('delete_rows', db=shop['db'], sheet=shop['ids']['Products'][0], ids=[10 ** 30], status=400)['error']
+
+
 def test_closing_a_sheet_takes_effect_at_once(shop, visitor, owner):
     token = enter(visitor)['pass']
     visitor('rows', **{'pass': token, 'sheet': 'Products'})

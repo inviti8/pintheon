@@ -1207,6 +1207,11 @@ def update_file_ipns_hashes():
 DATA_REQUEST_LIMIT = 8 * MEGABYTE
 
 
+# Input that is well-formed but absurd, such as a number too big to store or
+# brackets nested thousands deep, is refused like any other bad request.
+ABSURD_INPUT = (OverflowError, RecursionError)
+
+
 def _too_large():
     if (request.content_length or 0) > DATA_REQUEST_LIMIT:
         return True
@@ -1228,6 +1233,8 @@ def data_route(action):
                 return jsonify({'error': 'That is too much to send at once.'}), 413
             try:
                 result = checked()
+            except ABSURD_INPUT:
+                return jsonify({'error': 'The request is not understood.'}), 400
             except DataError as error:
                 return jsonify({'error': str(error)}), error.status
             except sqlite3.Error as error:
@@ -1565,25 +1572,29 @@ def _new_pass(page, database_id):
     for old in [key for key, (count, expires) in _pass_adds.items() if expires < now]:
         del _pass_adds[old]
     expires = now + PASS_SECONDS
-    payload = base64.urlsafe_b64encode(json.dumps({'i': secrets.token_hex(8), 'p': page, 'd': database_id, 'e': expires}).encode()).decode('ascii')
+    payload = base64.urlsafe_b64encode(json.dumps({'i': secrets.token_hex(8), 'p': page, 'd': _pass_database(database_id), 'e': expires}).encode()).decode('ascii')
     return payload + '.' + _sign_pass(payload), expires
+
+
+def _pass_database(database_id):
+    """Stands for a database inside a pass without naming it to the visitor."""
+    return hmac.new(_PASS_SECRET, ('database|' + database_id).encode('ascii'), hashlib.sha256).hexdigest()[:16]
 
 
 def _read_pass(token):
     """What a pass says, if it is one of ours, still in date, and its page is
     still linked to the same database."""
-    if not isinstance(token, str) or token.count('.') != 1 or len(token) > 600:
+    if not isinstance(token, str) or not token.isascii() or token.count('.') != 1 or len(token) > 600:
         return None
     payload, signature = token.split('.')
-    try:
-        if not hmac.compare_digest(signature, _sign_pass(payload)):
-            return None
-        said = json.loads(base64.urlsafe_b64decode(payload.encode('ascii')))
-    except (ValueError, UnicodeError):
+    if not hmac.compare_digest(signature, _sign_pass(payload)):
         return None
-    if said['e'] < time.time() or REGISTRY.linked_database(said['p']) != said['d']:
+    # Signed by this node, so it is what _new_pass wrote.
+    said = json.loads(base64.urlsafe_b64decode(payload.encode('ascii')))
+    database_id = REGISTRY.linked_database(said['p'])
+    if said['e'] < time.time() or database_id is None or _pass_database(database_id) != said['d']:
         return None
-    return said
+    return dict(said, d=database_id)
 
 
 def _same_site():
@@ -1609,11 +1620,13 @@ def visitor_route(action, limit):
                 return jsonify({'error': 'That is too much to send at once.'}), 413
             if not _same_site():
                 return jsonify({'error': 'This can only be used from the page itself.'}), 403
-            body = request.get_json(silent=True)
-            if not isinstance(body, dict):
-                return jsonify({'error': 'The request is not understood.'}), 400
             try:
+                body = request.get_json(silent=True)
+                if not isinstance(body, dict):
+                    return jsonify({'error': 'The request is not understood.'}), 400
                 result = f(body)
+            except ABSURD_INPUT:
+                return jsonify({'error': 'The request is not understood.'}), 400
             except DataError as error:
                 return jsonify({'error': str(error)}), error.status
             except sqlite3.Error as error:
@@ -1741,12 +1754,14 @@ def key_route(rule, methods):
             if key is None:
                 return jsonify({'error': 'A valid key is needed.'}), 401
             body = {}
-            if request.method != 'GET' and request.get_data(cache=True):
-                body = request.get_json(silent=True)
-                if not isinstance(body, dict):
-                    return jsonify({'error': 'The request is not understood.'}), 400
             try:
+                if request.method != 'GET' and request.get_data(cache=True):
+                    body = request.get_json(silent=True)
+                    if not isinstance(body, dict):
+                        return jsonify({'error': 'The request is not understood.'}), 400
                 return jsonify(f(key, body, **where))
+            except ABSURD_INPUT:
+                return jsonify({'error': 'The request is not understood.'}), 400
             except DataError as error:
                 return jsonify({'error': str(error)}), error.status
             except sqlite3.Error as error:

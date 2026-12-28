@@ -193,6 +193,13 @@ def test_csv_round_trip(store, shop):
     assert lines[2] == '"Frame, oak",10,,,,'
 
 
+def test_csv_export_defuses_formula_cells(store, shop):
+    db, sheet, c = shop
+    store.add_rows(db, sheet, [{str(c['item']): value} for value in ('=1+1', '+1', '-1', '@x', chr(9) + '=1', 'plain')])
+    cells = [line.split(',')[0] for line in store.export_csv(db, sheet)[1].splitlines()[1:]]
+    assert all(cell.strip('"').startswith("'") for cell in cells[:5]) and cells[5] == 'plain'
+
+
 def test_csv_import_is_all_or_nothing(store, shop):
     db, sheet, c = shop
     with pytest.raises(DataError) as error:
