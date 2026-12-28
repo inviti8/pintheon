@@ -178,3 +178,10 @@ def login(browser, machine, session_client, keystore=None):
         'vault_key': keystore.vault_key(machine),
     }
     return browser.post('/authorize', json=body), body
+
+
+def shown_page(response):
+    """Which screen the admin page tells the browser to show."""
+    import json, re
+    html = response.get_data(as_text=True)
+    return json.loads(re.search(r'<script id="boot" type="application/json">(.*?)</script>', html, re.S).group(1))['page']

@@ -9,7 +9,7 @@ the database are stubbed, so nothing here touches a chain or a daemon.
 
 from datetime import datetime, timedelta
 
-from conftest import Client, login
+from conftest import Client, login, shown_page
 
 def test_owner_can_log_in_and_use_the_dashboard(machine, new_browser):
     browser, owner = new_browser(), Client()
@@ -72,8 +72,7 @@ def test_session_expires_on_the_server(machine, new_browser):
     assert machine.auth_nonce is None
 
     # The next visit gets a fresh session and the login page.
-    page = browser.get('/admin').get_data(as_text=True)
-    assert 'page="authorize.html"' in page
+    assert shown_page(browser.get('/admin')) == 'authorize'
     assert machine.session_ends > datetime.now()
 
 
@@ -106,8 +105,8 @@ def test_admin_page_shows_dashboard_only_to_the_session_browser(machine, new_bro
     login(browser, machine, owner)
     session_pub, session_ends = machine.session_pub, machine.session_ends
 
-    assert 'page="dashboard.html"' in browser.get('/admin').get_data(as_text=True)
-    assert 'page="authorize.html"' in new_browser().get('/admin').get_data(as_text=True)
+    assert shown_page(browser.get('/admin')) == 'dashboard'
+    assert shown_page(new_browser().get('/admin')) == 'authorize'
 
     # A stranger loading the page must not disturb the live session.
     assert machine.session_active
@@ -125,7 +124,7 @@ def test_owner_can_take_the_session_over_from_another_browser(machine, new_brows
 
     assert second_browser.post('/dashboard_data', data=second.form(machine)).status_code == 200
     assert first_browser.post('/dashboard_data', data=first.form(machine)).status_code == 401
-    assert 'page="authorize.html"' in first_browser.get('/admin').get_data(as_text=True)
+    assert shown_page(first_browser.get('/admin')) == 'authorize'
 
 
 def test_authorize_request_cannot_be_replayed(machine, new_browser):
@@ -148,7 +147,7 @@ def test_logout_ends_the_session(machine, new_browser):
     assert browser.post('/deauthorize', json=form).status_code == 200
     assert not machine.session_active
     assert browser.post('/dashboard_data', data=form).status_code == 403
-    assert 'page="authorize.html"' in browser.get('/admin').get_data(as_text=True)
+    assert shown_page(browser.get('/admin')) == 'authorize'
 
 
 def test_cors_is_limited_to_access_token_routes(machine, new_browser):

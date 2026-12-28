@@ -1,24 +1,17 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pintheon wallet address</title>
   <link rel="icon" type="image/x-icon" href="{{ url_for('static', filename='favicon.ico') }}">
-  <link rel="stylesheet" href="{{ url_for('static', filename='onsenui.min.css') }}">
-  <link rel="stylesheet" href="{{ url_for('static', filename='onsen-css-components.min.css') }}">
-  <link rel="stylesheet" href="{{ url_for('static', filename='theme.css') }}">
-  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
-  <script src="{{ url_for('static', filename='onsenui.min.js') }}"></script>
+  <link rel="stylesheet" href="{{ url_for('static', filename='ui/app.css') }}">
 </head>
 <body>
-  <ons-navigator swipeable id="Nav" page="{{page}}.html"></ons-navigator>
-  <template id="top_up.html">
-    <ons-page id="top_up" modifier="gradient">
-      <div class="card-container">
-        <ons-card style="background: url('{{qr}}') no-repeat center / cover; " modifier="outlined">
-        </ons-card>
-      </div>
-    </ons-page>
-  </template>
-  <script src="{{js}}"></script>
-
+  <main class="card narrow">
+    <h1>Wallet address</h1>
+    <p>Scan to send XLM to this node's wallet.</p>
+    <img class="qr" src="{{ qr }}" alt="QR code of the node's wallet address">
+  </main>
 </body>
 </html>

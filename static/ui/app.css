@@ -161,6 +161,15 @@ input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-
 .detail dd { margin: 0; display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; min-width: 0; }
 .detail-value { word-break: break-all; }
 
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 1.25rem; margin-top: 1.5rem; }
+.panel h2 { margin-top: 0; }
+.panel .notice { margin: 1rem 0 0; }
+.inline { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; }
+.inline input, .inline select { flex: 1; min-width: 12rem; width: auto; }
+.logo-preview { height: 3rem; width: 3rem; object-fit: contain; }
+
+.qr { display: block; width: 100%; max-width: 16rem; height: auto; border-radius: var(--radius); }
+
 .dialog {
     width: min(32rem, calc(100vw - 2rem));
     padding: 1.5rem;
@@ -173,6 +182,9 @@ input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-
 .dialog h2 { margin-top: 0; }
 
 @media (max-width: 40rem) {
+    .topbar { gap: 0.75rem; padding: 0.75rem 1rem; }
+    .topbar .node { flex: 1; }
+    .topbar nav { order: 3; flex-basis: 100%; }
     .card { margin: 1rem; padding: 1.25rem; }
     .detail { flex-direction: column; align-items: flex-start; gap: 0.25rem; }
     .detail dt { width: auto; }

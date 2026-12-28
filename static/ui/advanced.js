@@ -220,6 +220,10 @@ export const Advanced = ({ dash, update }) => {
                     <dd><span class="detail-value">${dash.address || 'Not available'}</span>${dash.address ? html` <${CopyButton} text=${dash.address} />` : null}</dd>
                 </div>
             </dl>
+            <details class="terms">
+                <summary>Show the address as a QR code</summary>
+                <img class="qr" src=${session.boot.wallet_qr} alt="QR code of the wallet address" />
+            </details>
             ${tokens.length === 0
                 ? html`<p class="empty">No balances to show.</p>`
                 : html`

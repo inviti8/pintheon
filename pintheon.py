@@ -49,7 +49,6 @@ SCRIPT_DIR = os.path.abspath( os.path.dirname( __file__ ) )
 # Paths derived from config.py (which handles env vars, CLI flags, .env file)
 STATIC_PATH = os.path.join(SCRIPT_DIR, "static")
 DB_PATH = os.path.join(config.DB_PATH, "enc_db.json")
-COMPONENT_PATH = os.path.join(SCRIPT_DIR, "components")
 CUSTOM_HOMEPAGE_PATH = config.CUSTOM_HOMEPAGE_PATH
 
 PINTHEON = PintheonMachine(
@@ -76,16 +75,6 @@ def _is_session_browser():
     if not expected or not presented:
         return False
     return hmac.compare_digest(presented, expected)
-
-def _load_components(comp):
-   result = None
-   with open(os.path.join(COMPONENT_PATH, f'{comp}.html'), 'r') as f:
-        result = f.read()
-
-   return result
-
-def _load_js(comp):
- return url_for('static', filename=f'{comp}.js')
 
 def _payload_valid(fields, data):
    result = True
@@ -420,6 +409,12 @@ def unauthorized_access(e):
 
 ##ROUTES## 
 
+@app.errorhandler(requests.exceptions.ConnectionError)
+def dependency_unreachable(e):
+    # The IPFS daemon or the network did not answer: say so instead of a bare 500.
+    print(f'Dependency unreachable: {e}')
+    return jsonify({'error': 'A service this node depends on is not responding. Try again shortly.', 'success': False}), 503
+
 @app.route('/')
 def root():
     """Root route - serve custom homepage if exists, otherwise return 403"""
@@ -497,7 +492,7 @@ def custom_homepage_static(filename):
     # Otherwise, serve index.html and let the client-side router handle it
     return send_from_directory(CUSTOM_HOMEPAGE_PATH, 'index.html')
 
-# The new admin UI loads only its own scripts and styles: no inline script,
+# The admin UI loads only its own scripts and styles: no inline script,
 # nothing from other origins.
 ADMIN_CSP = "; ".join([
     "default-src 'self'",
@@ -511,10 +506,11 @@ ADMIN_CSP = "; ".join([
     "frame-ancestors 'none'",
 ])
 
-def _admin_next(page, session_data):
+def _admin_page(page, session_data):
     boot = {
         'page': page,
         'logo': url_for('static', filename='pintheon_logo.png'),
+        'wallet_qr': url_for('static', filename='stellar_wallet_qr.png'),
         'network': config.NETWORK,
         'version': config.VERSION,
         'session': {
@@ -524,7 +520,7 @@ def _admin_next(page, session_data):
             'nonce': session_data['nonce'],
         },
     }
-    response = make_response(render_template('admin_next.html', boot=boot))
+    response = make_response(render_template('admin.html', boot=boot))
     response.headers['Content-Security-Policy'] = ADMIN_CSP
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['Referrer-Policy'] = 'no-referrer'
@@ -552,7 +548,8 @@ def admin():
     print(PINTHEON.soroban_online())
     print('-----------------------------------')
 
-    PINTHEON.logo_url = url_for('static', filename='pintheon_logo.png')
+    if not PINTHEON.logo_url:
+        PINTHEON.logo_url = url_for('static', filename='pintheon_logo.png')
     PINTHEON.stellar_logo_url = url_for('static', filename='stellar_logo.png')
     stellar_light_logo = url_for('static', filename='stellar_logo_light.png')
     stellar_dark_logo = url_for('static', filename='stellar_logo_dark.png')
@@ -570,29 +567,13 @@ def admin():
     if not PINTHEON.logged_in:
         pub = PINTHEON.new_session()
 
-    template = PINTHEON.view_template
-    components=_load_components(PINTHEON.view_components)
     page = PINTHEON.active_page
     # A live session belongs to one browser. Anyone else gets the login page;
     # authenticating with the keystore there takes the session over.
     if PINTHEON.state == 'idle' and PINTHEON.logged_in and not _is_session_browser():
         page = 'authorize'
     session_data = { 'pub': pub, 'generator_pub': PINTHEON.node_pub, 'time': PINTHEON.session_ends, 'nonce': PINTHEON.session_nonce }
-    if request.args.get('ui') == 'next':
-        return _admin_next(page, session_data)
-    js=_load_js(PINTHEON.view_components)
-    logo=PINTHEON.logo_url
-    customization = PINTHEON.get_customization()
-    theme = customization['themes'][customization['current_theme']]
-    bg_img = customization['bg_img']
-    shared_dialogs=_load_components(PINTHEON.shared_dialogs)
-    shared_dialogs_js=_load_js(PINTHEON.shared_dialogs)
-    client_tokens= _load_js('macaroons_js_bundle')
-    theme_css = url_for('static', filename=theme+'-theme.css')
-    
-    return render_template(template, page=page, components=components, js=js, logo=logo, bg_img=bg_img, theme_css=theme_css, shared_dialogs=shared_dialogs, shared_dialogs_js=shared_dialogs_js, client_tokens=client_tokens, session_data=session_data)
-    
-    return _admin()
+    return _admin_page(page, session_data)
 
 @app.route('/.well-known/stellar.toml')
 def stellar_toml():
@@ -642,12 +623,9 @@ def update_stellar_toml():
 @app.route('/top_up_stellar')
 def top_up_stellar():
    PINTHEON.stellar_wallet_qr = url_for('static', filename='stellar_wallet_qr.png')
-   template = 'top_up.html'
-   page = 'top_up'
-   js=_load_js('top_up')
-   qr=PINTHEON.stellar_wallet_qr
-
-   return render_template(template, page=page, js=js, qr=qr)
+   response = make_response(render_template('top_up.html', qr=PINTHEON.stellar_wallet_qr))
+   response.headers['Content-Security-Policy'] = ADMIN_CSP
+   return response
 
 @app.route('/end_session', methods=['POST'])
 @require_local_access

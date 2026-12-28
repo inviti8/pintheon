@@ -12,6 +12,7 @@ const directoriesOf = (dash) => (dash.directory_list || []).map((d) => d.Name).f
 const UploadDialog = ({ dash, onDone, onClose }) => {
     const [file, setFile] = useState(null);
     const [directory, setDirectory] = useState('');
+    const [receiver, setReceiver] = useState('');
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState(null);
 
@@ -20,7 +21,8 @@ const UploadDialog = ({ dash, onDone, onClose }) => {
         setBusy(true);
         setError(null);
         try {
-            await session.call('/upload', { file, encrypted: 'false', directory: directory || undefined });
+            const to = receiver.trim();
+            await session.call('/upload', { file, encrypted: to ? 'true' : 'false', receiver_pub: to || undefined, directory: directory || undefined });
             await onDone();
             onClose();
         } catch (e) {
@@ -41,6 +43,12 @@ const UploadDialog = ({ dash, onDone, onClose }) => {
                         ${directoriesOf(dash).map((name) => html`<option value=${'/' + name}>${name}</option>`)}
                     </select>
                 <//>
+                <details class="terms">
+                    <summary>Encrypt for one recipient</summary>
+                    <${Field} label="Recipient's public key" hint="Only the holder of the matching key can open the file. Leave empty to upload it as it is.">
+                        <input type="text" value=${receiver} onInput=${(e) => setReceiver(e.target.value)} autocomplete="off" spellcheck=${false} />
+                    <//>
+                </details>
                 <${Notice}>${error}<//>
                 <div class="dialog-actions">
                     <${Button} kind="quiet" disabled=${busy} onClick=${onClose}>Cancel<//>
@@ -60,6 +68,7 @@ const DirectoryDialog = ({ onDone, onClose }) => {
         setBusy(true);
         setError(null);
         try {
+            if (name.includes('/') || name.includes('\\')) throw new Error('A directory name cannot contain slashes.');
             await session.call('/create_directory', { name: name.trim() });
             await onDone();
             onClose();
@@ -73,7 +82,7 @@ const DirectoryDialog = ({ onDone, onClose }) => {
         <${Dialog} title="New directory" onClose=${onClose}>
             <form onSubmit=${submit}>
                 <${Field} label="Name">
-                    <input type="text" required pattern="[^/\\\\]+" title="A name without slashes" value=${name} onInput=${(e) => setName(e.target.value)} />
+                    <input type="text" required maxlength="64" value=${name} onInput=${(e) => setName(e.target.value)} />
                 <//>
                 <${Notice}>${error}<//>
                 <div class="dialog-actions">
