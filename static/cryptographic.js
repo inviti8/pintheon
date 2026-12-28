@@ -183,7 +183,7 @@ const  encryptJsonObject = async function(obj, password) {
     for (let key in obj) {
       // Checking if value is an object and not null
       if (typeof obj[key] === 'object' && obj[key] !== null){
-        ob[key] = await encryptJsonObject(obj[key]);
+        ob[key] = await encryptJsonObject(obj[key], password);
       } else if (typeof obj[key] === 'string'){ 
           ob[key] = await encryptAES(obj[key], password);
       }
@@ -197,7 +197,7 @@ const  decryptJsonObject = async function(obj, password) {
     for (let key in obj) {
       // Checking if value is an object and not null
       if (typeof obj[key] === 'object' && obj[key] !== null){
-        ob[key] = await decryptJsonObject(obj[key]);
+        ob[key] = await decryptJsonObject(obj[key], password);
       } else if (typeof obj[key] === 'string'){ 
           ob[key] = await decryptAES(obj[key], password);
           ob[key] = ob[key].replace(`/\\r|\\n|\\/|\"/g`, "").replace(/"/g, "")
