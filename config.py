@@ -91,6 +91,11 @@ HOST = os.getenv('PINTHEON_HOST', '127.0.0.1' if DEBUG else '0.0.0.0')
 # else in the Host header is refused, which is what stops a web page that
 # points its own domain at 127.0.0.1 from talking to the admin port.
 ADMIN_HOSTS = {h.strip().lower() for h in os.getenv('PINTHEON_ADMIN_HOSTS', '').split(',') if h.strip()}
+# The most an uploaded website may expand to, and the most files it may hold.
+# Generous, because exported canvases are thousands of image tiles; the point
+# is only to stop an archive built to fill the disk.
+SITE_MAX_MB = int(os.getenv('PINTHEON_SITE_MAX_MB', '4096'))
+SITE_MAX_FILES = int(os.getenv('PINTHEON_SITE_MAX_FILES', '100000'))
 # The largest request the app reads, in megabytes.
 MAX_UPLOAD_MB = int(os.getenv('PINTHEON_MAX_UPLOAD_MB', '200'))
 

@@ -396,8 +396,14 @@ def _is_safe_zip_member(member_name, target_dir):
     # Check if the member path starts with the target directory
     return member_path.startswith(target_dir + os.sep) or member_path == target_dir
 
-SITE_MAX_BYTES = 200 * MEGABYTE
-SITE_MAX_FILES = 5000
+SITE_MAX_BYTES = config.SITE_MAX_MB * MEGABYTE
+SITE_MAX_FILES = config.SITE_MAX_FILES
+# Room left on the disk after a website is unpacked.
+SITE_SPARE_BYTES = 500 * MEGABYTE
+
+
+def _disk_free(path):
+    return shutil.disk_usage(path).free
 
 
 def _extract_zip_to_homepage(zip_file):
@@ -408,8 +414,12 @@ def _extract_zip_to_homepage(zip_file):
             members = zip_ref.infolist()
             # What an archive says it expands to is the most it can write:
             # extraction stops at that size.
-            if len(members) > SITE_MAX_FILES or sum(member.file_size for member in members) > SITE_MAX_BYTES:
+            expanded = sum(member.file_size for member in members)
+            if len(members) > SITE_MAX_FILES or expanded > SITE_MAX_BYTES:
                 print("Refusing a website archive that expands beyond the limit")
+                return False
+            if expanded + SITE_SPARE_BYTES > _disk_free(os.path.dirname(CUSTOM_HOMEPAGE_PATH) or '.'):
+                print("Refusing a website archive: not enough room on the disk")
                 return False
             if not all(_is_safe_zip_member(member.filename, CUSTOM_HOMEPAGE_PATH) for member in members):
                 print("Refusing a website archive with a path outside the site")

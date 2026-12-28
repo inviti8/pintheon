@@ -88,6 +88,10 @@ def test_a_site_archive_is_checked_whole_before_the_site_in_place_is_touched(nod
     assert node._extract_zip_to_homepage(site({str(n): 'x' for n in range(4)})) is False
     assert node._extract_zip_to_homepage(site({'index.html': 'x', '../outside.txt': 'x'})) is False
     assert node._extract_zip_to_homepage(io.BytesIO(b'not a zip')) is False
+    monkeypatch.setattr(node, 'SITE_MAX_FILES', 100000)
+    monkeypatch.setattr(node, '_disk_free', lambda path: node.SITE_SPARE_BYTES + 3)
+    assert node._extract_zip_to_homepage(site({'index.html': 'four'})) is False      # would leave too little room
+    assert node.config.SITE_MAX_MB == 4096 and node.config.SITE_MAX_FILES == 100000
     assert (home / 'index.html').read_text() == 'first' and not (tmp_path / 'outside.txt').exists()
 
 
