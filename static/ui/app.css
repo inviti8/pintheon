@@ -265,6 +265,12 @@ input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-
 .sheet-tabs button.add { color: var(--text); }
 .sheet .empty .button { margin-top: 0.5rem; }
 
+.policy { padding: 0.25rem 0 0.75rem; border-top: 1px solid var(--line); }
+.policy h2 { margin-top: 0.75rem; }
+.policy .check { margin-bottom: 0.4rem; }
+.ticks { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; margin: 0 0 0.75rem 1.6rem; padding: 0.5rem 0.75rem; border: 1px solid var(--line); border-radius: 6px; }
+.ticks legend { padding: 0 0.35rem; font-size: 0.875rem; color: var(--muted); }
+.ticks .check { margin: 0; }
 .plain-list { list-style: none; margin: 0 0 1rem; padding: 0; border: 1px solid var(--line); border-radius: var(--radius); }
 .plain-list li { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: 0.6rem 0.8rem; border-bottom: 1px solid var(--line); }
 .plain-list li:last-child { border-bottom: none; }

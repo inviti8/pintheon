@@ -1,6 +1,6 @@
 # Node databases: design
 
-Status: stages 1 and 2 are built (see "What exists today"). Stage 3 is design only. Decisions taken so far are listed at the end.
+Status: all three stages are built in the node (see "What exists today"). Stage 3 is not reachable from the internet until the image's public port lets its four paths through, and it has not been tried through the tunnel. Decisions taken so far are listed at the end.
 
 ## What this is for
 
@@ -36,11 +36,30 @@ Stage 2, for apps and agents on the same computer:
 - **Keys.** The owner creates a key in the Apps section, sees it once, and gives it to an app or agent. The node keeps only a hash. A key carries its own limits: files (none, read, write), databases (none, read, change rows, change structure) for all databases or per database, and whether it may create databases. Keys can expire, and work whether or not the owner is logged in.
 - **Keys replaced app access tokens.** The old tokens and their routes are gone. The app routes for files take the new key, as an `Authorization: Bearer` header or in the `access_token` form field.
 - **The key API**, `/data/v1/` on the local admin port: describe, create and change databases, sheets, columns and rows, list files, and manage page links, each checked against the key. Sheets and columns are addressed by name. Rows a key adds are marked with the key's name. A key cannot delete a database or manage keys.
-- **Page links.** A database can be linked to the homepage or to an HTML file on the node, from the database's menu or through the key API. The node reports whether the page already contains the script line. A linked page cannot use the data yet; that is stage 3.
+- **Page links.** A database can be linked to the homepage or to an HTML file on the node, from the database's menu or through the key API. The node reports whether the page already contains the script line. What a linked page's visitors may do is stage 3, below.
 
-Not built yet from the sections below: a view of what each key did (rows record who added them, but the grid does not show it), the "link to another row" and "file" column types, selecting a range of cells, restoring a snapshot from the interface (the copies are on disk under `databases/snapshots`), limits the owner can adjust, and everything in stage 3.
+Stage 3, for the visitors of a linked page:
 
-The owner's interface talks to the node with the same session-signed JSON POSTs as the rest of the admin page, one per action (`POST /data/rows`, `/data/apply` and so on). The table under "The API" was the plan; what keys actually use is the `/data/v1/` API described above, and pages will get their own in stage 3.
+- **The owner opens things, sheet by sheet.** In a database's menu, "Pages that use this database", then "Visitors" beside a linked page: for each sheet, whether visitors can see its rows and which columns, and whether they can add rows and which columns they fill in. Nothing is open until ticked. Unticking, unlinking the page, or deleting the database closes it at once.
+- **The client script**, `/data/client.js`. A page that includes it can call `Pintheon.sheet('Orders').add({...})`, `Pintheon.sheet('Products').rows({...})` and `Pintheon.sheets()`. Columns are addressed by name.
+- **Three public routes** and no others: `POST /data/pub/pass`, `/data/pub/rows`, `/data/pub/add`. There is no route by which a visitor could change or delete a row.
+- **What the node enforces on each request:**
+  - Hidden columns are never returned, and cannot be sorted, filtered or searched on, so they cannot be guessed at either.
+  - A sheet that is closed, add-only or nonexistent answers the same way.
+  - Adding returns nothing about the new row.
+  - Requests a browser marks as coming from another website are refused, and only JSON is accepted, which another site cannot send without the browser asking first.
+  - Passes last an hour, are bound to the page and database, and allow 20 additions each.
+  - Visitors of one page can add at most 1,000 rows a day to a sheet.
+  - A request can be at most 64 KB.
+  - Per visitor address: 60 passes, 60 additions and 600 reads an hour.
+- **"Add it for me".** For an uploaded website the node inserts the line into the index file. For a file on IPFS it adds a copy with the line, moves the link and the visitor settings to the copy, and tells the owner the new address; the original is untouched.
+- Rows visitors add are marked `visitor:<page>`.
+
+Passes are signed with a secret made when the node starts, so a restart ends them; the client script asks for a new one by itself.
+
+Not built yet from the sections below: limits the owner can adjust (the numbers above are fixed), a usage view, a "stop accepting" button separate from unticking, a view of what each key did (rows record who added them, but the grid does not show it), the "link to another row" and "file" column types, selecting a range of cells, restoring a snapshot from the interface (the copies are on disk under `databases/snapshots`), and the signed visitor address (option B).
+
+The owner's interface talks to the node with the same session-signed JSON POSTs as the rest of the admin page, one per action (`POST /data/rows`, `/data/apply` and so on). The table under "The API" was the plan; what keys actually use is the `/data/v1/` API and what pages use is `/data/pub/`, both described above.
 
 ## What it is not
 

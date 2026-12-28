@@ -584,13 +584,83 @@ const Sheet = ({ db, sheet, reloadStructure, onNotice }) => {
 const SCRIPT_LINE = '<script src="/data/client.js"></script>';
 const HOMEPAGE = 'homepage';
 
-const PagesDialog = ({ db, files, onClose }) => {
+// What visitors of one linked page may do, sheet by sheet.
+const VisitorsPanel = ({ page, label, onBack }) => {
+    const [view, setView] = useState(null);
+    const [error, setError] = useState(null);
+    const [busy, setBusy] = useState(false);
+
+    useEffect(() => {
+        (async () => {
+            try {
+                setView(await call('policies', { page }));
+            } catch (e) {
+                setError(e.message);
+            }
+        })();
+    }, [page]);
+
+    const save = async (sheet, policy) => {
+        setBusy(true);
+        setError(null);
+        try {
+            setView(await call('set_policy', { page, sheet: sheet.id, ...policy }));
+        } catch (e) {
+            setError(e.message);
+        }
+        setBusy(false);
+    };
+    const every = (sheet) => sheet.columns.map((c) => c.id);
+    const toggle = (list, id, on) => (on ? [...list, id] : list.filter((x) => x !== id));
+
+    const columns = (sheet, policy, key, legend) => html`
+        <fieldset class="ticks" disabled=${busy}>
+            <legend>${legend}</legend>
+            ${sheet.columns.map((c) => html`
+                <label key=${c.id} class="check">
+                    <input type="checkbox" checked=${policy[key].includes(c.id)}
+                        onChange=${(e) => save(sheet, { ...policy, [key]: toggle(policy[key], c.id, e.target.checked) })} />
+                    ${c.name}
+                </label>`)}
+        </fieldset>`;
+
+    return html`
+        <p><strong>${label}</strong>: what its visitors can do</p>
+        <p class="muted">Anyone on the internet who opens the page can do what you allow here, and nothing else. Whatever you let visitors see is public. Visitors can never change or delete a row.</p>
+        <${Notice}>${error}<//>
+        ${view === null ? (error ? null : html`<p class="muted">Loading</p>`) : view.sheets.map((sheet) => {
+            const policy = sheet.policy;
+            return html`
+                <div class="policy" key=${sheet.id}>
+                    <h2>${sheet.name}</h2>
+                    ${sheet.columns.length === 0 ? html`<p class="muted">This sheet has no columns.</p>` : html`
+                        <label class="check">
+                            <input type="checkbox" disabled=${busy} checked=${policy.see}
+                                onChange=${(e) => save(sheet, { ...policy, see: e.target.checked, see_columns: e.target.checked ? every(sheet) : [] })} />
+                            Visitors can see its rows
+                        </label>
+                        ${policy.see ? columns(sheet, policy, 'see_columns', 'Columns they see') : null}
+                        <label class="check">
+                            <input type="checkbox" disabled=${busy} checked=${policy.add}
+                                onChange=${(e) => save(sheet, { ...policy, add: e.target.checked, add_columns: e.target.checked ? every(sheet) : [] })} />
+                            Visitors can add rows
+                        </label>
+                        ${policy.add ? columns(sheet, policy, 'add_columns', 'Columns they fill in') : null}
+                        ${policy.add && !policy.see ? html`<p class="field-hint">Visitors cannot read back what they or others added.</p>` : null}`}
+                </div>`;
+        })}
+        <div class="dialog-actions"><${Button} kind="quiet" onClick=${onBack}>Back to pages<//></div>`;
+};
+
+const PagesDialog = ({ db, files, refresh, onClose }) => {
     const [links, setLinks] = useState(null);
     const [page, setPage] = useState(HOMEPAGE);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState(null);
+    const [notice, setNotice] = useState(null);
+    const [visitors, setVisitors] = useState(null);
     const pages = files.filter((f) => f.Type === 'text/html');
-    const label = (id) => (id === HOMEPAGE ? 'The homepage' : (pages.find((f) => f.CID === id) || { Name: id.slice(0, 12) + '…' }).Name);
+    const label = (id) => (id === HOMEPAGE ? 'The homepage' : (pages.find((f) => f.CID === id) || { Name: 'File ' + id.slice(0, 12) + '…' }).Name);
 
     const run = async (action, fields) => {
         setBusy(true);
@@ -604,27 +674,60 @@ const PagesDialog = ({ db, files, onClose }) => {
     };
     useEffect(() => { run('links', {}); }, []);
 
+    // "Add it for me": the node puts the line into the page.
+    const addLine = async (link) => {
+        setBusy(true);
+        setError(null);
+        setNotice(null);
+        try {
+            const done = await call('add_script', { page: link.page });
+            if (done.new_address) {
+                setNotice('The line was added to a copy of the page, which has a new address: ' + done.new_address + '. The original file is unchanged. Links to the old address still open the old page.');
+                await refresh();
+            } else if (done.changed) {
+                setNotice('The line was added to the page.');
+            }
+            setLinks((await call('links', { db })).links);
+        } catch (e) {
+            setError(e.message);
+        }
+        setBusy(false);
+    };
+
     const state = (link) => (link.ready === true ? 'Ready: the page loads the data script.'
-        : link.ready === false ? 'The page does not load the data script yet. Add the line below to it.'
+        : link.ready === false ? 'The page does not load the data script yet.'
             : 'The page could not be checked: it is not set up yet, or could not be read.');
     const linked = links || [];
 
+    if (visitors) {
+        return html`
+            <${Dialog} title="Pages that use this database" onClose=${onClose}>
+                <${VisitorsPanel} page=${visitors} label=${label(visitors)} onBack=${() => setVisitors(null)} />
+            <//>`;
+    }
+
     return html`
         <${Dialog} title="Pages that use this database" onClose=${onClose}>
-            <p class="muted">Link the homepage or an HTML file on this node. A linked page will be able to use this database once you open a sheet to visitors, which is not available yet.</p>
+            <p class="muted">Link the homepage or an HTML file on this node, then choose what its visitors can see or add. Until you do, they can do nothing.</p>
             ${links === null ? html`<p class="muted">Loading</p>` : linked.length === 0 ? html`<p class="empty">No page is linked.</p>` : html`
                 <ul class="plain-list">
                     ${linked.map((link) => html`
                         <li key=${link.page}>
                             <div><strong>${label(link.page)}</strong><span class="field-hint">${state(link)}</span></div>
-                            <${Button} kind="quiet-danger" disabled=${busy} onClick=${() => run('unlink', { page: link.page })}>Unlink<//>
+                            <div class="row-actions">
+                                ${link.ready === false ? html`<${Button} kind="quiet" disabled=${busy} onClick=${() => addLine(link)}>Add it for me<//>` : null}
+                                <${Button} kind="quiet" disabled=${busy} onClick=${() => setVisitors(link.page)}>Visitors<//>
+                                <${Button} kind="quiet-danger" disabled=${busy} onClick=${() => run('unlink', { page: link.page })}>Unlink<//>
+                            </div>
                         </li>`)}
                 </ul>`}
             ${linked.some((link) => link.ready === false) ? html`
+                <p class="field-hint">A page needs this line inside it to use the database. Add it yourself, or use "Add it for me".</p>
                 <div class="inline">
                     <input type="text" class="code" readonly aria-label="Line to add to the page" value=${SCRIPT_LINE} />
                     <${CopyButton} text=${SCRIPT_LINE} label="Copy line" />
                 </div>` : null}
+            <${Notice} kind="info">${notice}<//>
             <h2>Link a page</h2>
             <div class="inline">
                 <select aria-label="Page" value=${page} onChange=${(e) => setPage(e.target.value)}>
@@ -633,7 +736,7 @@ const PagesDialog = ({ db, files, onClose }) => {
                 </select>
                 <${Button} busy=${busy} onClick=${() => run('link', { page })}>Link<//>
             </div>
-            <p class="field-hint">A page uses one database. Linking a page that is linked elsewhere moves it here.</p>
+            <p class="field-hint">A page uses one database. Linking a page that is linked elsewhere moves it here and closes what its visitors could do.</p>
             <${Notice}>${error}<//>
             <div class="dialog-actions"><${Button} kind="quiet" onClick=${onClose}>Close<//></div>
         <//>`;
@@ -641,7 +744,7 @@ const PagesDialog = ({ db, files, onClose }) => {
 
 // ---- one database ----
 
-const Database = ({ id, files, onLeave }) => {
+const Database = ({ id, files, refresh, onLeave }) => {
     const [database, setDatabase] = useState(null);
     const [sheetId, setSheetId] = useState(null);
     const [error, setError] = useState(null);
@@ -713,7 +816,7 @@ const Database = ({ id, files, onLeave }) => {
             ${dialog && dialog.type === 'rename' ? html`
                 <${NameDialog} title="Rename the database" label="Database name" initial=${database.name} action="Rename" onClose=${() => setDialog(null)}
                     onSave=${async (name) => setDatabase(await call('rename', { db: id, name }))} />` : null}
-            ${dialog && dialog.type === 'pages' ? html`<${PagesDialog} db=${id} files=${files} onClose=${() => setDialog(null)} />` : null}
+            ${dialog && dialog.type === 'pages' ? html`<${PagesDialog} db=${id} files=${files} refresh=${refresh} onClose=${() => setDialog(null)} />` : null}
             ${dialog && dialog.type === 'delete-sheet' ? html`
                 <${Confirm} title=${'Delete the sheet "' + sheet.name + '"?'} action="Delete sheet"
                     message="Every row in this sheet is deleted with it."
@@ -755,7 +858,7 @@ const Databases = () => {
                 <h1>Data</h1>
                 <${Button} onClick=${() => setAdding(true)}>New database<//>
             </header>
-            <p class="muted">Keep records on this node, such as sales, orders or contacts, in sheets that work like a spreadsheet. A database is private to you.</p>
+            <p class="muted">Keep records on this node, such as sales, orders or contacts, in sheets that work like a spreadsheet. A database is private to you unless you link it to a page and open a sheet to that page's visitors.</p>
             <${Notice}>${error}<//>
             ${list === null ? (error ? null : html`<p class="muted">Loading</p>`) : list.length === 0
                 ? html`<p class="empty">No databases yet.</p>`
@@ -776,6 +879,6 @@ const Databases = () => {
         </section>`;
 };
 
-export const Data = ({ path, dash }) => (path
-    ? html`<${Database} key=${path} id=${path} files=${dash.file_list || []} onLeave=${() => { window.location.hash = '#data'; }} />`
+export const Data = ({ path, dash, refresh }) => (path
+    ? html`<${Database} key=${path} id=${path} files=${dash.file_list || []} refresh=${refresh} onLeave=${() => { window.location.hash = '#data'; }} />`
     : html`<${Databases} />`);

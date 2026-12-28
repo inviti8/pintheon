@@ -523,7 +523,10 @@ class DataStore:
             'values': {str(c['id']): _present(row[f'c_{int(c["id"])}'], c) for c in sheet['columns']},
         }
 
-    def rows(self, database_id, sheet_id, limit=100, offset=0, sort=None, descending=False, filters=None, search=None):
+    def rows(self, database_id, sheet_id, limit=100, offset=0, sort=None, descending=False, filters=None, search=None, only=None):
+        """A page of rows. With only, a list of column ids, nothing outside
+        those columns is returned, searched, sorted on or filtered on: that
+        is what a visitor is shown, and a search must not reveal the rest."""
         try:
             limit = max(1, min(int(limit), MAX_PAGE))
             offset = max(0, int(offset))
@@ -531,6 +534,9 @@ class DataStore:
             raise DataError('The page asked for is not understood.')
         with self._open(database_id) as db:
             sheet = self._sheet(db, sheet_id)
+            if only is not None:
+                allowed = {int(column_id) for column_id in only}
+                sheet['columns'] = [c for c in sheet['columns'] if c['id'] in allowed]
             where, values = self._where(sheet, filters, search)
             order = 'id'
             if sort not in (None, '', 'id'):
@@ -549,6 +555,12 @@ class DataStore:
                     if summary[index * 3 + 2]:
                         totals[str(column['id'])] = {'sum': summary[index * 3], 'average': summary[index * 3 + 1]}
         return {'rows': [self._row(sheet, row) for row in found], 'total': total, 'offset': offset, 'limit': limit, 'totals': totals}
+
+    def added_since(self, database_id, sheet_id, by, since):
+        """How many rows this author added to a sheet since a moment (ISO, UTC)."""
+        with self._open(database_id) as db:
+            sheet = self._sheet(db, sheet_id)
+            return db.execute(f'SELECT COUNT(*) FROM {sheet["table"]} WHERE created_by = ? AND created_at >= ?', (by, since)).fetchone()[0]
 
     def _checked(self, sheet, values):
         if not isinstance(values, dict):

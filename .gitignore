@@ -7,3 +7,4 @@ static/stellar_wallet_qr.png
 priv_docs/
 .claude/
 .env
+security_audit/

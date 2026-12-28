@@ -139,6 +139,15 @@ let keys = [
 let links = [{ page: 'homepage', database: databases[0].id, created: stamp(), ready: false }];
 const linksFor = (f) => links.filter((l) => !f.db || l.database === f.db).map((l) => ({ ...l, database_name: (databases.find((d) => d.id === l.database) || {}).name }));
 
+const policies = {};
+const policyView = (page) => {
+    const link = links.find((l) => l.page === page) || fail('That page is not linked.', 404);
+    const d = databases.find((x) => x.id === link.database);
+    const nothing = { see: false, add: false, see_columns: [], add_columns: [] };
+    return { page, database: d.id, database_name: d.name,
+        sheets: d.sheets.map((s) => ({ id: s.id, name: s.name, columns: copy(s.columns), policy: (policies[page] || {})[s.id] || nothing })) };
+};
+
 const ANSWERS = {
     keys: () => ({ keys: copy(keys) }),
     create_key: (f) => {
@@ -155,7 +164,21 @@ const ANSWERS = {
         links.push({ page: f.page, database: database(f).id, created: stamp(), ready: f.page === 'homepage' ? false : true });
         return { links: linksFor(f) };
     },
-    unlink: (f) => { links = links.filter((l) => l.page !== f.page); return { links: linksFor(f) }; },
+    unlink: (f) => { links = links.filter((l) => l.page !== f.page); delete policies[f.page]; return { links: linksFor(f) }; },
+    policies: (f) => policyView(f.page),
+    set_policy: (f) => {
+        policies[f.page] = policies[f.page] || {};
+        const see = f.see === true && (f.see_columns || []).length > 0;
+        const add = f.add === true && (f.add_columns || []).length > 0;
+        policies[f.page][f.sheet] = { see, add, see_columns: see ? f.see_columns : [], add_columns: add ? f.add_columns : [] };
+        return policyView(f.page);
+    },
+    add_script: (f) => {
+        const link = links.find((l) => l.page === f.page) || fail('That page is not linked.', 404);
+        if (link.ready) return { changed: false, page: f.page };
+        link.ready = true;
+        return { changed: true, page: f.page };
+    },
     databases: () => ({ databases: databases.map(summary) }),
     create: (f) => {
         const made = build(named(f.name, 'database'), [['Sheet 1', [], []]]);

@@ -132,6 +132,23 @@ def test_sort_filter_search_page_and_totals(store, shop):
         store.rows(db, sheet, sort='id; DROP TABLE t_1')
 
 
+def test_rows_limited_to_some_columns_reveal_nothing_else(store, shop):
+    db, sheet, c = shop
+    store.add_rows(db, sheet, [{str(c['item']): 'Print', str(c['amount']): 30, str(c['status']): 'Sent'},
+                               {str(c['item']): 'Frame', str(c['amount']): 10, str(c['status']): 'New'}], by='visitor:homepage')
+    page = store.rows(db, sheet, only=[c['item']])
+    assert [set(r['values']) for r in page['rows']] == [{str(c['item'])}] * 2 and page['totals'] == {}
+    assert store.rows(db, sheet, only=[c['item']], search='Sent')['total'] == 0     # not found through a hidden column
+    assert store.rows(db, sheet, only=[c['item']], search='Fra')['total'] == 1
+    for hidden in ({'sort': c['amount']}, {'filters': [{'column': c['amount'], 'op': 'gt', 'value': 20}]}):
+        with pytest.raises(DataError):
+            store.rows(db, sheet, only=[c['item']], **hidden)
+    assert store.rows(db, sheet, only=[])['rows'][0]['values'] == {}
+    assert store.added_since(db, sheet, 'visitor:homepage', '2000-01-01T00:00:00Z') == 2
+    assert store.added_since(db, sheet, 'visitor:homepage', '2999-01-01T00:00:00Z') == 0
+    assert store.added_since(db, sheet, 'owner', '2000-01-01T00:00:00Z') == 0
+
+
 def test_rename_and_retype_a_column(store, shop):
     db, sheet, c = shop
     store.add_rows(db, sheet, [{str(c['item']): '12'}, {str(c['item']): '7.5'}])

@@ -104,6 +104,43 @@ def test_deleting_a_database_drops_its_links_and_grants(registry):
     assert registry.check(secret)['permissions']['only'] == {OTHER: 'read'}
 
 
+def test_visitors_may_do_nothing_until_told(registry):
+    registry.link('homepage', DB)
+    assert registry.policies('homepage') == {}
+    registry.set_policy('homepage', 3, see=True, add=True, see_columns=[5, '6', 5], add_columns=[7])
+    assert registry.policies('homepage') == {3: {'see': True, 'add': True, 'see_columns': [5, 6], 'add_columns': [7]}}
+    # Seeing or adding with no columns ticked is nothing.
+    registry.set_policy('homepage', 3, see=True, add=True, see_columns=[], add_columns=[7])
+    assert registry.policies('homepage')[3] == {'see': False, 'add': True, 'see_columns': [], 'add_columns': [7]}
+    registry.set_policy('homepage', 3, see='yes', add=1, see_columns=[5], add_columns=[7])
+    assert registry.policies('homepage') == {}
+    for bad in ({'see_columns': 'all'}, {'see_columns': ['x']}, {'add_columns': {'a': 1}}):
+        with pytest.raises(DataError):
+            registry.set_policy('homepage', 3, see=True, add=True, **bad)
+    with pytest.raises(DataError):
+        registry.set_policy(CID, 3, see=True, see_columns=[1])
+
+
+def test_policies_follow_the_link(registry):
+    registry.link('homepage', DB)
+    registry.link(CID, DB)
+    registry.set_policy('homepage', 3, see=True, see_columns=[5])
+    registry.set_policy(CID, 3, add=True, add_columns=[5])
+    registry.link('homepage', DB)
+    assert registry.policies('homepage')            # linking again to the same database keeps it
+    registry.link('homepage', OTHER)
+    assert registry.policies('homepage') == {}      # another database: start from nothing
+    registry.move_link(CID, 'QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG')
+    assert registry.policies(CID) == {} and registry.linked_database(CID) is None
+    assert registry.policies('QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG')[3]['add'] is True
+    registry.unlink('QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG')
+    assert registry.policies('QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG') == {}
+    registry.link(CID, DB)
+    registry.set_policy(CID, 3, see=True, see_columns=[5])
+    registry.forget_database(DB)
+    assert registry.policies(CID) == {}
+
+
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX permissions')
 def test_the_registry_file_is_private(registry):
     registry.create_key('App', {})

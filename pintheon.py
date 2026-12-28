@@ -18,6 +18,12 @@ import shutil
 import toml
 from flask_limiter import Limiter
 import sqlite3
+import base64
+import hashlib
+import secrets
+import time
+from datetime import datetime, timezone
+from urllib.parse import urlparse
 import json
 import re
 from nodedata import DataStore, DataError
@@ -1421,6 +1427,295 @@ def data_link(req):
 def data_unlink(req):
     REGISTRY.unlink(req.get('page'))
     return {'links': _links(req.get('db'))}
+
+
+##WHAT VISITORS OF A PAGE MAY DO, SET BY THE OWNER##
+
+def _policy_view(page):
+    database_id = REGISTRY.linked_database(page)
+    if database_id is None:
+        raise DataError('That page is not linked.', 404)
+    described = DATA.describe(database_id)
+    policies = REGISTRY.policies(page)
+    nothing = {'see': False, 'add': False, 'see_columns': [], 'add_columns': []}
+    return {'page': page, 'database': database_id, 'database_name': described['name'],
+            'sheets': [{'id': sheet['id'], 'name': sheet['name'], 'columns': sheet['columns'],
+                        'policy': policies.get(sheet['id'], nothing)} for sheet in described['sheets']]}
+
+
+@data_route('policies')
+def data_policies(req):
+    return _policy_view(req.get('page'))
+
+
+@data_route('set_policy')
+def data_set_policy(req):
+    page = req.get('page')
+    view = _policy_view(page)
+    sheet = next((s for s in view['sheets'] if str(s['id']) == str(req.get('sheet'))), None)
+    if sheet is None:
+        raise DataError('No such sheet.', 404)
+    REGISTRY.set_policy(page, sheet['id'], see=req.get('see'), add=req.get('add'),
+                        see_columns=req.get('see_columns'), add_columns=req.get('add_columns'))
+    return _policy_view(page)
+
+
+SCRIPT_LINE = b'<script src="/data/client.js"></script>'
+
+
+def _with_script(html):
+    """The page with the data script line added, in the head if it has one."""
+    if DATA_SCRIPT.search(html):
+        return html
+    for closing in (rb'</head\s*>', rb'</body\s*>'):
+        found = re.search(closing, html, re.I)
+        if found:
+            return html[:found.start()] + SCRIPT_LINE + b'\n' + html[found.start():]
+    return html + b'\n' + SCRIPT_LINE + b'\n'
+
+
+def _copy_with_script(cid):
+    """Add a copy of an HTML file on the node with the script line in it.
+    Returns the copy's address. The original is left as it is."""
+    html = PINTHEON.read_file(cid, PAGE_READ_LIMIT + 1)
+    if html is None:
+        raise DataError('The page could not be read from this node.')
+    if len(html) > PAGE_READ_LIMIT:
+        raise DataError('The page is too large to change here. Add the line to it yourself.')
+    record = next((f for f in PINTHEON.get_files() if f.get('CID') == cid), None)
+    name = record['Name'] if record else 'page.html'
+    added = PINTHEON.add_file_to_ipfs(file_name=name, file_type='text/html', file_data=_with_script(html), return_file_info=True)
+    if not isinstance(added, dict) or not added.get('Hash'):
+        raise DataError('The copy could not be added to this node.')
+    return added['Hash']
+
+
+@data_route('add_script')
+def data_add_script(req):
+    """'Add it for me': put the script line into a linked page."""
+    page = req.get('page')
+    if REGISTRY.linked_database(page) is None:
+        raise DataError('That page is not linked.', 404)
+    if _page_ready(page):
+        return {'changed': False, 'page': page}
+    kind = str(PINTHEON.homepage_type).lower()
+    if page == HOMEPAGE and kind in ('2', 'upload'):
+        if not _custom_homepage_exists():
+            raise DataError('There is no uploaded website to change.')
+        path = os.path.join(CUSTOM_HOMEPAGE_PATH, _get_custom_homepage_file())
+        if os.path.getsize(path) > PAGE_READ_LIMIT:
+            raise DataError('The page is too large to change here. Add the line to it yourself.')
+        with open(path, 'rb') as handle:
+            html = handle.read()
+        with open(path + '.new', 'wb') as handle:
+            handle.write(_with_script(html))
+        os.replace(path + '.new', path)
+        return {'changed': True, 'page': page}
+    if page == HOMEPAGE:
+        if kind not in ('1', 'ipfs-hash') or PINTHEON.homepage_hash in (None, '', 'none'):
+            raise DataError('Set a homepage in Settings first.')
+        PINTHEON.homepage_hash = _copy_with_script(PINTHEON.homepage_hash)
+        PINTHEON.update_customization()
+        return {'changed': True, 'page': page, 'new_address': PINTHEON.homepage_hash}
+    copy = _copy_with_script(page)
+    REGISTRY.move_link(page, copy)
+    return {'changed': True, 'page': copy, 'new_address': copy}
+
+
+##DATA, FOR THE VISITORS OF A LINKED PAGE##
+# These are the only data routes meant to be reached from the internet. A
+# page holds no secret, so nothing here trusts the page: every request is
+# checked against what the owner opened for that page, and counted.
+
+VISITOR_REQUEST_LIMIT = 64 * 1024
+VISITOR_PAGE = 100
+PASS_SECONDS = 3600
+PASS_ADDS = 20
+VISITOR_ROWS_PER_DAY = 1000
+_PASS_SECRET = secrets.token_bytes(32)
+_pass_adds = {}
+
+
+def _page_of(path):
+    """Which linked page a visitor is on, from the path in their address bar."""
+    found = re.match(r'^/ipfs/([A-Za-z0-9]{40,120})', str(path or ''))
+    if not found:
+        return HOMEPAGE
+    cid = found.group(1)
+    if (REGISTRY.linked_database(cid) is None and cid == PINTHEON.homepage_hash
+            and str(PINTHEON.homepage_type).lower() in ('1', 'ipfs-hash')):
+        return HOMEPAGE
+    return cid
+
+
+def _sign_pass(payload):
+    return hmac.new(_PASS_SECRET, payload.encode('ascii'), hashlib.sha256).hexdigest()
+
+
+def _new_pass(page, database_id):
+    now = int(time.time())
+    for old in [key for key, (count, expires) in _pass_adds.items() if expires < now]:
+        del _pass_adds[old]
+    expires = now + PASS_SECONDS
+    payload = base64.urlsafe_b64encode(json.dumps({'i': secrets.token_hex(8), 'p': page, 'd': database_id, 'e': expires}).encode()).decode('ascii')
+    return payload + '.' + _sign_pass(payload), expires
+
+
+def _read_pass(token):
+    """What a pass says, if it is one of ours, still in date, and its page is
+    still linked to the same database."""
+    if not isinstance(token, str) or token.count('.') != 1 or len(token) > 600:
+        return None
+    payload, signature = token.split('.')
+    try:
+        if not hmac.compare_digest(signature, _sign_pass(payload)):
+            return None
+        said = json.loads(base64.urlsafe_b64decode(payload.encode('ascii')))
+    except (ValueError, UnicodeError):
+        return None
+    if said['e'] < time.time() or REGISTRY.linked_database(said['p']) != said['d']:
+        return None
+    return said
+
+
+def _same_site():
+    """Whether a browser says this request comes from a page of this site.
+    Browsers set these headers themselves; a page's code cannot change them.
+    A program that is not a browser can send what it likes, and then gets
+    only what any visitor is allowed."""
+    site = request.headers.get('Sec-Fetch-Site')
+    if site:
+        return site == 'same-origin'
+    origin = request.headers.get('Origin')
+    if origin:
+        return urlparse(origin).netloc in (request.host, request.headers.get('X-Forwarded-Host'))
+    return True
+
+
+def visitor_route(action, limit):
+    def decorator(f):
+        def wrapper():
+            if request.mimetype != 'application/json':
+                return jsonify({'error': 'The request is not understood.'}), 415
+            if request.content_length is None or request.content_length > VISITOR_REQUEST_LIMIT:
+                return jsonify({'error': 'That is too much to send at once.'}), 413
+            if not _same_site():
+                return jsonify({'error': 'This can only be used from the page itself.'}), 403
+            body = request.get_json(silent=True)
+            if not isinstance(body, dict):
+                return jsonify({'error': 'The request is not understood.'}), 400
+            try:
+                result = f(body)
+            except DataError as error:
+                return jsonify({'error': str(error)}), error.status
+            except sqlite3.Error as error:
+                print(f'Database error in /data/pub/{action}: {error}')
+                return jsonify({'error': 'That did not work. Try again later.'}), 500
+            response = jsonify(result)
+            response.headers['Cache-Control'] = 'no-store'
+            return response
+
+        wrapper.__name__ = 'visitor_' + action
+        app.add_url_rule('/data/pub/' + action, endpoint='visitor_' + action, view_func=limiter.limit(limit)(wrapper), methods=['POST'])
+        return f
+    return decorator
+
+
+def _visitor_sheet(body, action):
+    """The sheet a visitor asks for and what they may do with it. Anything
+    not opened to this page looks the same as something that does not exist."""
+    said = _read_pass(body.get('pass'))
+    if said is None:
+        raise DataError('The pass has run out.', 401)
+    closed = DataError('That is not open to visitors of this page.', 403)
+    policies = REGISTRY.policies(said['p'])
+    for sheet in DATA.describe(said['d'])['sheets']:
+        if sheet['name'].lower() == str(body.get('sheet')).lower():
+            policy = policies.get(sheet['id'])
+            if not policy or not policy[action]:
+                raise closed
+            allowed = set(policy['see_columns'] if action == 'see' else policy['add_columns'])
+            return said, sheet, [c for c in sheet['columns'] if c['id'] in allowed]
+    raise closed
+
+
+def _visitor_column(columns, name):
+    for column in columns:
+        if column['name'].lower() == str(name).lower():
+            return column
+    raise DataError(f'There is no column called "{str(name)[:64]}" here.')
+
+
+@app.route('/data/client.js', methods=['GET'])
+def data_client_script():
+    response = send_from_directory(STATIC_PATH, 'data-client.js', mimetype='text/javascript')
+    response.headers['Cache-Control'] = 'no-cache'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    return response
+
+
+@visitor_route('pass', '60 per hour')
+def visitor_pass(body):
+    page = _page_of(body.get('page'))
+    database_id = REGISTRY.linked_database(page)
+    if database_id is None:
+        raise DataError('This page is not linked to a database.', 404)
+    policies = REGISTRY.policies(page)
+    sheets = []
+    for sheet in DATA.describe(database_id)['sheets']:
+        policy = policies.get(sheet['id'])
+        if not policy:
+            continue
+        sheets.append({
+            'name': sheet['name'],
+            'see': [c['name'] for c in sheet['columns'] if c['id'] in policy['see_columns']] if policy['see'] else None,
+            'add': [{'name': c['name'], 'type': c['type'], 'options': c['options']} for c in sheet['columns'] if c['id'] in policy['add_columns']] if policy['add'] else None,
+        })
+    token, expires = _new_pass(page, database_id)
+    return {'pass': token, 'expires': expires, 'sheets': sheets}
+
+
+@visitor_route('rows', '600 per hour')
+def visitor_rows(body):
+    said, sheet, columns = _visitor_sheet(body, 'see')
+    filters = body.get('filters') or []
+    if not isinstance(filters, list) or not all(isinstance(item, dict) for item in filters):
+        raise DataError('A filter is not understood.')
+    filters = [dict(item, column=_visitor_column(columns, item.get('column'))['id']) for item in filters]
+    sort = body.get('sort')
+    try:
+        limit = max(1, min(int(body.get('limit', VISITOR_PAGE)), VISITOR_PAGE))
+    except (TypeError, ValueError):
+        raise DataError('The page asked for is not understood.')
+    page = DATA.rows(said['d'], sheet['id'], limit=limit, offset=body.get('offset', 0),
+                     sort=_visitor_column(columns, sort)['id'] if sort else None, descending=body.get('descending') is True,
+                     filters=filters, search=body.get('search') if isinstance(body.get('search'), str) else None,
+                     only=[c['id'] for c in columns])
+    names = {str(c['id']): c['name'] for c in columns}
+    return {'rows': [{'id': row['id'], 'added': row['created_at'], 'values': {names[k]: v for k, v in row['values'].items()}} for row in page['rows']],
+            'total': page['total'], 'offset': page['offset'], 'limit': page['limit']}
+
+
+@visitor_route('add', '60 per hour')
+def visitor_add(body):
+    said, sheet, columns = _visitor_sheet(body, 'add')
+    values = body.get('values')
+    if not isinstance(values, dict) or not values:
+        raise DataError('There is nothing to add.')
+    row = {str(_visitor_column(columns, name)['id']): value for name, value in values.items()}
+    if all(value is None or str(value).strip() == '' for value in row.values()):
+        raise DataError('There is nothing to add.')
+    used = _pass_adds.get(said['i'], (0, said['e']))[0]
+    if used >= PASS_ADDS:
+        raise DataError('That is enough for now. Try again later.', 429)
+    author = 'visitor:' + said['p']
+    today = datetime.now(timezone.utc).strftime('%Y-%m-%dT00:00:00Z')
+    if DATA.added_since(said['d'], sheet['id'], author, today) >= VISITOR_ROWS_PER_DAY:
+        raise DataError('This page is not taking more today. Try again tomorrow.', 429)
+    DATA.add_rows(said['d'], sheet['id'], [row], by=author)
+    _pass_adds[said['i']] = (used + 1, said['e'])
+    # Nothing about the new row is sent back: adding does not let you read.
+    return {'added': True}
 
 
 ##DATA, FOR APPS AND AGENTS WITH A KEY##

@@ -91,6 +91,8 @@ class Registry:
                     connection.execute('CREATE TABLE IF NOT EXISTS keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, '
                                        'hint TEXT NOT NULL, permissions TEXT NOT NULL, created TEXT NOT NULL, expires TEXT, last_used TEXT)')
                     connection.execute('CREATE TABLE IF NOT EXISTS links (page TEXT PRIMARY KEY, database_id TEXT NOT NULL, created TEXT NOT NULL)')
+                    connection.execute('CREATE TABLE IF NOT EXISTS policies (page TEXT NOT NULL, sheet_id INTEGER NOT NULL, see INTEGER NOT NULL, '
+                                       'adds INTEGER NOT NULL, see_columns TEXT NOT NULL, add_columns TEXT NOT NULL, PRIMARY KEY (page, sheet_id))')
                     self._ready = True
                 connection.execute('BEGIN IMMEDIATE')
                 yield connection
@@ -199,6 +201,10 @@ class Registry:
         if not isinstance(database_id, str) or not _DATABASE_ID.match(database_id):
             raise DataError('No such database.', 404)
         with self._open() as db:
+            current = db.execute('SELECT database_id FROM links WHERE page = ?', (page,)).fetchone()
+            if current is not None and current['database_id'] != database_id:
+                # What visitors could do belonged to the old database's sheets.
+                db.execute('DELETE FROM policies WHERE page = ?', (page,))
             db.execute('INSERT INTO links (page, database_id, created) VALUES (?, ?, ?) '
                        'ON CONFLICT(page) DO UPDATE SET database_id = excluded.database_id, created = excluded.created',
                        (page, database_id, _now().strftime(_TIME)))
@@ -207,12 +213,73 @@ class Registry:
         with self._open() as db:
             if db.execute('DELETE FROM links WHERE page = ?', (str(page),)).rowcount == 0:
                 raise DataError('That page is not linked.', 404)
+            db.execute('DELETE FROM policies WHERE page = ?', (str(page),))
+
+    def linked_database(self, page):
+        if not os.path.exists(self.path):
+            return None
+        with self._open() as db:
+            row = db.execute('SELECT database_id FROM links WHERE page = ?', (str(page),)).fetchone()
+        return row['database_id'] if row else None
+
+    def move_link(self, old_page, new_page):
+        """The page got a new address: carry its link and what visitors may do."""
+        new_page = clean_page(new_page)
+        with self._open() as db:
+            if db.execute('SELECT 1 FROM links WHERE page = ?', (str(old_page),)).fetchone() is None:
+                raise DataError('That page is not linked.', 404)
+            db.execute('DELETE FROM links WHERE page = ?', (new_page,))
+            db.execute('DELETE FROM policies WHERE page = ?', (new_page,))
+            db.execute('UPDATE links SET page = ? WHERE page = ?', (new_page, str(old_page)))
+            db.execute('UPDATE policies SET page = ? WHERE page = ?', (new_page, str(old_page)))
+
+    # ---- what visitors of a page may do ----
+    # Nothing, unless the owner says so, sheet by sheet and column by column.
+    # Visitors can be let see rows and add rows. They can never change or
+    # delete one.
+
+    def policies(self, page):
+        if not os.path.exists(self.path):
+            return {}
+        with self._open() as db:
+            rows = db.execute('SELECT * FROM policies WHERE page = ?', (str(page),)).fetchall()
+        return {row['sheet_id']: {'see': bool(row['see']), 'add': bool(row['adds']),
+                                  'see_columns': json.loads(row['see_columns']), 'add_columns': json.loads(row['add_columns'])}
+                for row in rows}
+
+    def set_policy(self, page, sheet_id, see=False, add=False, see_columns=None, add_columns=None):
+        def ids(given):
+            if not isinstance(given, list):
+                raise DataError('The columns are not understood.')
+            try:
+                return sorted({int(column_id) for column_id in given if not isinstance(column_id, bool)})
+            except (TypeError, ValueError):
+                raise DataError('The columns are not understood.')
+        see_columns = ids(see_columns or [])
+        add_columns = ids(add_columns or [])
+        see = see is True and bool(see_columns)
+        add = add is True and bool(add_columns)
+        try:
+            sheet_id = int(sheet_id)
+        except (TypeError, ValueError):
+            raise DataError('No such sheet.', 404)
+        with self._open() as db:
+            if db.execute('SELECT 1 FROM links WHERE page = ?', (str(page),)).fetchone() is None:
+                raise DataError('That page is not linked.', 404)
+            if not see and not add:
+                db.execute('DELETE FROM policies WHERE page = ? AND sheet_id = ?', (str(page), sheet_id))
+            else:
+                db.execute('INSERT INTO policies (page, sheet_id, see, adds, see_columns, add_columns) VALUES (?, ?, ?, ?, ?, ?) '
+                           'ON CONFLICT(page, sheet_id) DO UPDATE SET see = excluded.see, adds = excluded.adds, '
+                           'see_columns = excluded.see_columns, add_columns = excluded.add_columns',
+                           (str(page), sheet_id, int(see), int(add), json.dumps(see_columns if see else []), json.dumps(add_columns if add else [])))
 
     def forget_database(self, database_id):
         """A database was deleted: drop its links and what keys held on it."""
         if not os.path.exists(self.path):
             return
         with self._open() as db:
+            db.execute('DELETE FROM policies WHERE page IN (SELECT page FROM links WHERE database_id = ?)', (database_id,))
             db.execute('DELETE FROM links WHERE database_id = ?', (database_id,))
             for row in db.execute('SELECT id, permissions FROM keys').fetchall():
                 permissions = json.loads(row['permissions'])
