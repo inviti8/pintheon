@@ -8,7 +8,7 @@ hvym-stellar==0.23.0
 pymacaroons==0.13.0
 tinydb==4.8.2
 tinydb-encrypted-jsonstorage==0.1.2
-cryptography>=46.0.3,<47
+cryptography>=50.0.0
 pycryptodome>=3.21.0,<4
 platformdirs>=4.3.6
 qrcode>=8.1

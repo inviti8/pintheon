@@ -97,7 +97,7 @@ ADMIN_HOSTS = {h.strip().lower() for h in os.getenv('PINTHEON_ADMIN_HOSTS', '').
 SITE_MAX_MB = int(os.getenv('PINTHEON_SITE_MAX_MB', '4096'))
 SITE_MAX_FILES = int(os.getenv('PINTHEON_SITE_MAX_FILES', '100000'))
 # The largest request the app reads, in megabytes.
-MAX_UPLOAD_MB = int(os.getenv('PINTHEON_MAX_UPLOAD_MB', '200'))
+MAX_UPLOAD_MB = int(os.getenv('PINTHEON_MAX_UPLOAD_MB', '1024'))
 
 
 # --- Ensure directories exist ---

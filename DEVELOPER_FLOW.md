@@ -71,7 +71,7 @@ All settings are driven by `config.py`, which reads in this order:
 | `PINTHEON_ADMIN_HOSTS` | none | none | Extra names the admin interface answers to, comma separated. It always answers to `localhost`, `127.0.0.1`, `::1` and `local.pintheon.com`, and refuses every other Host |
 | `PINTHEON_SITE_MAX_MB` | `4096` | `4096` | Most an uploaded website may expand to |
 | `PINTHEON_SITE_MAX_FILES` | `100000` | `100000` | Most files an uploaded website may hold |
-| `PINTHEON_MAX_UPLOAD_MB` | `200` | `200` | Largest request the app reads |
+| `PINTHEON_MAX_UPLOAD_MB` | `1024` | `1024` | Largest request the app reads |
 
 Override any setting inline:
 

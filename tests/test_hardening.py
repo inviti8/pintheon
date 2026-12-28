@@ -96,4 +96,4 @@ def test_a_site_archive_is_checked_whole_before_the_site_in_place_is_touched(nod
 
 
 def test_requests_have_a_size_limit(node):
-    assert node.app.config['MAX_CONTENT_LENGTH'] == 201 * 1024 * 1024
+    assert node.app.config['MAX_CONTENT_LENGTH'] == 1025 * 1024 * 1024
