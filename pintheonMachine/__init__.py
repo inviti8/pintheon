@@ -1491,8 +1491,11 @@ class PintheonMachine(object):
         encrypted_data = None
         file_data = file.read()
         with tempfile.TemporaryDirectory() as temp_dir:
-            original_path = os.path.join(temp_dir, file.filename)
-            encrypted_path = os.path.join(temp_dir, f"{file.filename}.7z")
+            # The name comes from the uploader: keep only its last component so
+            # it cannot point outside the temporary directory.
+            safe_name = os.path.basename(file.filename.replace('\\', '/')) or 'file'
+            original_path = os.path.join(temp_dir, safe_name)
+            encrypted_path = os.path.join(temp_dir, f"{safe_name}.7z")
             sharedKey = StellarSharedKey(self.stellar_25519_keypair, receiver_pub)
             
             with open(original_path, 'wb') as f:

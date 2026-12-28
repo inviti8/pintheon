@@ -212,8 +212,13 @@ def _handle_upload(required, request, is_logo=False, is_bg_img=False, encrypted=
         if field not in request.form:
             return "Missing or empty value for field: {}".format(field), 400
 
+    # The name comes from the uploader and ends up in a directory path: keep
+    # only its last component.
+    file_name = os.path.basename((file.filename or '').replace('\\', '/'))
+    if file_name in ('', '.', '..'):
+        return "Invalid file name", 400
+
     file_data = file.read()
-    file_name = file.filename
     file_type = file.mimetype
     receiver_pub = None
 
@@ -224,7 +229,7 @@ def _handle_upload(required, request, is_logo=False, is_bg_img=False, encrypted=
         # the upload was already read above; rewind so the archive is not empty
         file.stream.seek(0)
         file_data = PINTHEON.stellar_shared_archive(file, receiver_pub)
-        file_name = f"{file.filename}.7z"
+        file_name = f"{file_name}.7z"
         file_type = 'application/x-7z-compressed'
 
     ipfs_response = PINTHEON.add_file_to_ipfs(file_name=file_name, file_type=file_type, file_data=file_data, is_logo=is_logo, is_bg_img=is_bg_img, encrypted=encrypted, receiver_pub=receiver_pub, return_file_info=return_file_info, mfs_directory=mfs_directory)

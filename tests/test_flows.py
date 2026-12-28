@@ -282,3 +282,49 @@ def test_launch_token_must_match_the_node_network(machine):
     machine.use_testnet = True
     assert machine.launch_token_verifier(lock.secret, token('testnet')).valid()
     assert not machine.launch_token_verifier(lock.secret, token('mainnet')).valid()
+
+
+def test_upload_keeps_only_the_last_part_of_the_file_name(app_module, machine, new_browser):
+    import io
+    from conftest import Client
+    client, browser = new_browser(), Client()
+    login(client, machine, browser)
+    seen = {}
+
+    def add(**kwargs):
+        seen.update(kwargs)
+        return {'ok': True}
+    machine.add_file_to_ipfs = add
+    try:
+        response = client.post('/upload', data={
+            **browser.form(machine), 'encrypted': 'false',
+            'file': (io.BytesIO(b'data'), '../../etc/passwd'),
+        }, content_type='multipart/form-data')
+        bad = client.post('/upload', data={
+            **browser.form(machine), 'encrypted': 'false',
+            'file': (io.BytesIO(b'data'), 'dir/..'),
+        }, content_type='multipart/form-data')
+    finally:
+        del machine.add_file_to_ipfs
+
+    assert response.status_code == 200
+    assert seen['file_name'] == 'passwd'
+    assert bad.status_code == 400
+
+
+def test_encrypted_archive_is_built_inside_its_temporary_directory(machine, monkeypatch, tmp_path):
+    import io
+    import pintheonMachine
+
+    class Upload(io.BytesIO):
+        filename = '../escaped.txt'
+
+    monkeypatch.setattr(pintheonMachine, 'StellarSharedKey',
+                        lambda keypair, pub: type('K', (), {'hash_of_shared_secret': lambda self: 'pw'})())
+    monkeypatch.setattr(pintheonMachine.tempfile, 'tempdir', str(tmp_path))
+    machine.stellar_25519_keypair = object()
+
+    data = machine.stellar_shared_archive(Upload(b'secret'), 'RECEIVER')
+
+    assert data[:6] == b"7z\xbc\xaf\x27\x1c"
+    assert list(tmp_path.iterdir()) == []
