@@ -97,3 +97,61 @@ def test_a_site_archive_is_checked_whole_before_the_site_in_place_is_touched(nod
 
 def test_requests_have_a_size_limit(node):
     assert node.app.config['MAX_CONTENT_LENGTH'] == 1025 * 1024 * 1024
+
+
+class Chunked:
+    """An upload that may only be read a piece at a time."""
+
+    def __init__(self, size):
+        self.left, self.largest = size, 0
+
+    def read(self, size=None):
+        assert size is not None and size > 0, 'the whole file was asked for at once'
+        self.largest = max(self.largest, size)
+        piece = b'x' * min(size, self.left)
+        self.left -= len(piece)
+        return piece
+
+
+def parse(headers, body):
+    from werkzeug.formparser import parse_form_data
+    data = b''.join(body)
+    environ = {'REQUEST_METHOD': 'POST', 'CONTENT_TYPE': headers['Content-Type'], 'CONTENT_LENGTH': str(len(data)), 'wsgi.input': io.BytesIO(data)}
+    return parse_form_data(environ)[2]
+
+
+def test_an_upload_is_passed_to_ipfs_a_piece_at_a_time(machine, tmp_path):
+    import types
+    from pathlib import Path
+    (tmp_path / 'on disk.bin').write_bytes(b'd' * 3000)
+    upload = Chunked(5 * 1024 * 1024 + 7)
+    headers, body = machine._multipart([('big "one".bin', upload), ('sub/on disk.bin', Path(tmp_path / 'on disk.bin')), ('note.txt', b'hello')])
+    assert isinstance(body, types.GeneratorType)
+    files = parse(headers, body).getlist('file')
+    assert [f.filename for f in files] == ['big "one".bin', 'sub/on disk.bin', 'note.txt']
+    assert [len(f.read()) for f in files] == [5 * 1024 * 1024 + 7, 3000, 5]
+    assert upload.largest == 1024 * 1024 and upload.left == 0
+
+
+def test_the_upload_route_hands_ipfs_a_stream(node, machine, monkeypatch):
+    import pintheonMachine
+    sent = {}
+
+    class Answer:
+        status_code = 200
+        def json(self):
+            return {'Name': 'a.bin', 'Hash': 'CID_STREAM', 'Size': '9'}
+
+    def post(url, **kwargs):
+        if url.endswith('/add'):
+            assert 'files' not in kwargs                      # requests would build the whole body in memory
+            sent['files'] = [(f.filename, f.read()) for f in parse(kwargs['headers'], kwargs['data']).getlist('file')]
+        return Answer()
+
+    monkeypatch.setattr(pintheonMachine.requests, 'post', post)
+    monkeypatch.setattr(machine, 'FAKE_IPFS', False, raising=False)
+    monkeypatch.setattr(machine, 'ipfs_endpoint', 'http://kubo.invalid/api/v0', raising=False)
+    monkeypatch.setattr(machine, 'pin_cid_to_ipfs', lambda cid: None, raising=False)     # stop before the node's records
+    with node.app.test_request_context('/upload', method='POST', data={'file': (io.BytesIO(b'streamed!'), '../a.bin')}):
+        node._handle_upload([], node.request)
+    assert sent['files'] == [('a.bin', b'streamed!')]

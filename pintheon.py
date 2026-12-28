@@ -222,21 +222,25 @@ def _handle_upload(required, request, is_logo=False, is_bg_img=False, encrypted=
     if file_name in ('', '.', '..'):
         return "Invalid file name", 400
 
-    file_data = file.read()
     file_type = file.mimetype
     receiver_pub = None
+    if encrypted == 'true' and 'receiver_pub' not in request.form:
+        return "Missing required field 'receiver_pub' for encrypted upload", 400
 
-    if encrypted == 'true':
-        if 'receiver_pub' not in request.form:
-            return "Missing required field 'receiver_pub' for encrypted upload", 400
-        receiver_pub = request.form['receiver_pub']
-        # the upload was already read above; rewind so the archive is not empty
-        file.stream.seek(0)
-        file_data = PINTHEON.stellar_shared_archive(file, receiver_pub)
-        file_name = f"{file_name}.7z"
-        file_type = 'application/x-7z-compressed'
-
-    ipfs_response = PINTHEON.add_file_to_ipfs(file_name=file_name, file_type=file_type, file_data=file_data, is_logo=is_logo, is_bg_img=is_bg_img, encrypted=encrypted, receiver_pub=receiver_pub, return_file_info=return_file_info, mfs_directory=mfs_directory)
+    # The upload is passed to IPFS as it is read, never held in memory whole:
+    # Flask has already put anything large in a temporary file on disk.
+    with tempfile.TemporaryDirectory() as work_dir:
+        source = file.stream
+        if encrypted == 'true':
+            receiver_pub = request.form['receiver_pub']
+            source = open(PINTHEON.stellar_shared_archive(file, receiver_pub, work_dir), 'rb')
+            file_name = f"{file_name}.7z"
+            file_type = 'application/x-7z-compressed'
+        try:
+            ipfs_response = PINTHEON.add_file_to_ipfs(file_name=file_name, file_type=file_type, file_data=source, is_logo=is_logo, is_bg_img=is_bg_img, encrypted=encrypted, receiver_pub=receiver_pub, return_file_info=return_file_info, mfs_directory=mfs_directory)
+        finally:
+            if source is not file.stream:
+                source.close()
 
     print('%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%')
     print('%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%')

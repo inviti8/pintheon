@@ -3,6 +3,7 @@
 import base64
 import io
 import json
+import re
 
 import py7zr
 import pytest
@@ -100,7 +101,8 @@ def test_encrypted_upload_contains_the_file(machine, new_browser, tmp_path):
     captured = {}
 
     def capture(**kwargs):
-        captured.update(kwargs)
+        # the archive is handed over as an open file, to be read while the call lasts
+        captured.update(kwargs, file_data=kwargs['file_data'].read())
         return []
 
     machine.add_file_to_ipfs = capture
@@ -191,7 +193,8 @@ def test_folder_upload_reports_the_wrapping_directory(db, monkeypatch, tmp_path)
 
     def fake_post(url, **kwargs):
         if url.endswith('/add'):
-            sent['names'] = sorted(part[1][0] for part in kwargs['files'])
+            sent['names'] = sorted(re.findall(rb'filename="([^"]+)"', b''.join(kwargs['data'])))
+            sent['names'] = [name.decode() for name in sent['names']]
             lines = [{'Name': 'index.html', 'Hash': 'CID_1', 'Size': '11'},
                      {'Name': 'css/main.css', 'Hash': 'CID_2', 'Size': '6'},
                      {'Name': 'css', 'Hash': 'CID_3', 'Size': '60'},
@@ -318,15 +321,16 @@ def test_encrypted_archive_is_built_inside_its_temporary_directory(machine, monk
     import io
     import pintheonMachine
 
-    class Upload(io.BytesIO):
-        filename = '../escaped.txt'
+    from werkzeug.datastructures import FileStorage
 
     monkeypatch.setattr(pintheonMachine, 'StellarSharedKey',
                         lambda keypair, pub: type('K', (), {'hash_of_shared_secret': lambda self: 'pw'})())
-    monkeypatch.setattr(pintheonMachine.tempfile, 'tempdir', str(tmp_path))
     machine.stellar_25519_keypair = object()
+    work = tmp_path / 'work'
+    work.mkdir()
 
-    data = machine.stellar_shared_archive(Upload(b'secret'), 'RECEIVER')
+    path = machine.stellar_shared_archive(FileStorage(io.BytesIO(b'secret'), filename='../escaped.txt'), 'RECEIVER', str(work))
 
-    assert data[:6] == b"7z\xbc\xaf\x27\x1c"
-    assert list(tmp_path.iterdir()) == []
+    assert open(path, 'rb').read(6) == b"7z\xbc\xaf\x27\x1c"
+    # only the archive is left, and nothing was written outside the directory
+    assert [p.name for p in work.iterdir()] == ['escaped.txt.7z'] and [p.name for p in tmp_path.iterdir()] == ['work']

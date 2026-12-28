@@ -56,6 +56,7 @@ from pathlib import Path
 import configparser
 import traceback
 import mimetypes
+from urllib3.fields import RequestField
 
 HVYM_BG_RGB = (152, 49, 74)
 HVYM_FG_RGB = (175, 232, 197)
@@ -84,6 +85,7 @@ REGISTRY_CONTRACT = 'CA6KQ5GYGI33VZB5IGWW7XXLLHR2MPEBWVDREU4P5ZGCSKRGHXBCRKXV'
 # Default timeout for IPFS API requests (in seconds)
 IPFS_API_TIMEOUT = 60
 IPFS_UPLOAD_TIMEOUT = 300  # Longer timeout for file uploads
+UPLOAD_CHUNK = 1024 * 1024  # how much of an upload is in memory at a time
 IPFS_GC_TIMEOUT = 600
 
 # How long to wait for a submitted Soroban transaction to be confirmed
@@ -1577,27 +1579,23 @@ class PintheonMachine(object):
     def stroops_to_xlm(self, stroops):
         return stroops / 10_000_000.0
     
-    def stellar_shared_archive(self, file, receiver_pub):
-        encrypted_data = None
-        file_data = file.read()
-        with tempfile.TemporaryDirectory() as temp_dir:
-            # The name comes from the uploader: keep only its last component so
-            # it cannot point outside the temporary directory.
-            safe_name = os.path.basename(file.filename.replace('\\', '/')) or 'file'
-            original_path = os.path.join(temp_dir, safe_name)
-            encrypted_path = os.path.join(temp_dir, f"{safe_name}.7z")
-            sharedKey = StellarSharedKey(self.stellar_25519_keypair, receiver_pub)
-            
-            with open(original_path, 'wb') as f:
-                f.write(file_data)
-            
-            with py7zr.SevenZipFile(encrypted_path, 'w', password=sharedKey.hash_of_shared_secret()) as archive:
-                archive.write(original_path, os.path.basename(original_path))
-            
-            with open(encrypted_path, 'rb') as f:
-                encrypted_data = f.read()
+    def stellar_shared_archive(self, file, receiver_pub, work_dir):
+        """Seal an uploaded file for one receiver, in work_dir, and return the
+        archive's path. The file goes from disk to disk: it is never held in
+        memory whole."""
+        # The name comes from the uploader: keep only its last component so
+        # it cannot point outside the directory.
+        safe_name = os.path.basename(file.filename.replace('\\', '/')) or 'file'
+        original_path = os.path.join(work_dir, safe_name)
+        encrypted_path = os.path.join(work_dir, f"{safe_name}.7z")
+        sharedKey = StellarSharedKey(self.stellar_25519_keypair, receiver_pub)
 
-        return encrypted_data
+        file.save(original_path)
+        with py7zr.SevenZipFile(encrypted_path, 'w', password=sharedKey.hash_of_shared_secret()) as archive:
+            archive.write(original_path, os.path.basename(original_path))
+        os.remove(original_path)
+
+        return encrypted_path
 
     @property
     def do_initialize(self):
@@ -2425,19 +2423,46 @@ class PintheonMachine(object):
         else:
                 return None
 
+    @staticmethod
+    def _multipart(parts):
+        """A multipart body for Kubo's /add, produced piece by piece so that a
+        large file is passed along as it is read and never held whole.
+
+        parts: (file name, source) pairs, a source being bytes, a Path, or an
+        open binary file. Returns (headers, body)."""
+        boundary = uuid.uuid4().hex
+
+        def pieces(source):
+            if isinstance(source, (bytes, bytearray)):
+                yield bytes(source)
+            elif isinstance(source, Path):
+                with open(source, 'rb') as handle:
+                    yield from iter(lambda: handle.read(UPLOAD_CHUNK), b'')
+            else:
+                yield from iter(lambda: source.read(UPLOAD_CHUNK), b'')
+
+        def body():
+            for name, source in parts:
+                # The same part headers requests itself would write.
+                field = RequestField(name='file', data=b'', filename=name)
+                field.make_multipart(content_type='application/octet-stream')
+                yield ('--' + boundary + '\r\n' + field.render_headers()).encode('utf-8')
+                yield from pieces(source)
+                yield b'\r\n'
+            yield ('--' + boundary + '--\r\n').encode('ascii')
+
+        return {'Content-Type': 'multipart/form-data; boundary=' + boundary}, body()
+
     def add_file_to_ipfs(self, file_name, file_type, file_data, is_logo=False, is_bg_img=False, encrypted=False, receiver_pub=None, return_file_info=False, mfs_directory=None, auto_publish_ipns=True):
         if self.FAKE_IPFS:
             return self.create_fake_ipfs_data()
         else:
             url = f'{self.ipfs_endpoint}/add'
 
-            files = {
-                'file': (
-                    file_name,  # Set a dummy filename for directory parts
-                    file_data,
-                        'application/x-directory' if isinstance(file_data, dict) else 'application/octet-stream'
-                )
-            }
+            # file_data may be bytes or an open file; either way it is streamed.
+            if isinstance(file_data, str):
+                file_data = file_data.encode('utf-8')
+            headers, body = self._multipart([(file_name, file_data)])
 
             params = {
                 'quiet': 'false',
@@ -2458,7 +2483,7 @@ class PintheonMachine(object):
                 'pin': 'true'
             }
 
-            response = requests.post(url, files=files, params=params, timeout=IPFS_UPLOAD_TIMEOUT)
+            response = requests.post(url, data=body, headers=headers, params=params, timeout=IPFS_UPLOAD_TIMEOUT)
 
             if response.status_code == 200:
                 ipfs_data = response.json()
@@ -2568,8 +2593,7 @@ class PintheonMachine(object):
             for file_name in file_names:
                 file_path = os.path.join(root, file_name)
                 rel_path = os.path.relpath(file_path, folder_path).replace(os.sep, '/')
-                with open(file_path, 'rb') as f:
-                    parts.append(('file', (rel_path, f.read(), 'application/octet-stream')))
+                parts.append((rel_path, Path(file_path)))     # read from disk as it is sent
         if not parts:
             return None
 
@@ -2581,7 +2605,8 @@ class PintheonMachine(object):
             'pin': 'true'
         }
         try:
-            response = requests.post(url, files=parts, params=params, timeout=IPFS_UPLOAD_TIMEOUT)
+            headers, body = self._multipart(parts)
+            response = requests.post(url, data=body, headers=headers, params=params, timeout=IPFS_UPLOAD_TIMEOUT)
         except requests.exceptions.RequestException as e:
             print(f'IPFS daemon unreachable: {e}')
             return None
