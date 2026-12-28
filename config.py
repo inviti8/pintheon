@@ -7,6 +7,7 @@ Reads from: CLI flags → environment variables → .env file → defaults.
 Usage:
     uv run python pintheon.py --debug              # testnet, debug logging, port 5000
     uv run python pintheon.py --debug --fake-ipfs  # same + fake IPFS data
+    uv run python pintheon.py --preview            # the admin UI on sample data, at /preview
     uv run python pintheon.py                      # production defaults from .env
 """
 
@@ -18,6 +19,15 @@ import sys
 if '--fake-ipfs' in sys.argv:
     os.environ['PINTHEON_FAKE_IPFS'] = 'true'
     sys.argv.remove('--fake-ipfs')
+
+# Preview serves the admin UI on sample data at /preview. It can only be asked
+# for on the command line: no environment variable or .env entry turns it on.
+_PREVIEW_REQUESTED = '--preview' in sys.argv
+if _PREVIEW_REQUESTED:
+    sys.argv.remove('--preview')
+    os.environ['PINTHEON_DEBUG'] = 'true'
+    os.environ['PINTHEON_FAKE_IPFS'] = 'true'
+    os.environ.setdefault('PINTHEON_NETWORK', 'testnet')
 
 if '--debug' in sys.argv:
     os.environ['PINTHEON_DEBUG'] = 'true'
@@ -40,6 +50,7 @@ NETWORK = os.getenv('PINTHEON_NETWORK', 'testnet')
 VERSION = os.getenv('PINTHEON_VERSION') or 'unknown'
 
 IN_CONTAINER = os.path.exists('/.dockerenv') or bool(os.environ.get('APPTAINER_CONTAINER'))
+PREVIEW = _PREVIEW_REQUESTED and not IN_CONTAINER
 
 
 # --- Data directory resolution ---

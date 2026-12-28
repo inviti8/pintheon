@@ -506,9 +506,10 @@ ADMIN_CSP = "; ".join([
     "frame-ancestors 'none'",
 ])
 
-def _admin_page(page, session_data):
+def _admin_page(page, session_data, preview=False):
     boot = {
         'page': page,
+        'preview': preview,
         'logo': url_for('static', filename='pintheon_logo.png'),
         'wallet_qr': url_for('static', filename='stellar_wallet_qr.png'),
         'network': config.NETWORK,
@@ -574,6 +575,20 @@ def admin():
         page = 'authorize'
     session_data = { 'pub': pub, 'generator_pub': PINTHEON.node_pub, 'time': PINTHEON.session_ends, 'nonce': PINTHEON.session_nonce }
     return _admin_page(page, session_data)
+
+PREVIEW_VIEWS = {'setup': 'new_node', 'interrupted': 'establish', 'login': 'authorize', 'dashboard': 'dashboard'}
+
+@app.route('/preview')
+def preview():
+    """The admin UI on sample data, for working on the front end.
+
+    Nothing here reads or changes the node: the page is told to answer its own
+    requests from a fixture. Only served when started with --preview.
+    """
+    if not config.PREVIEW:
+        abort(404)
+    page = PREVIEW_VIEWS.get(request.args.get('view'), 'dashboard')
+    return _admin_page(page, {'pub': '', 'generator_pub': '', 'time': '', 'nonce': ''}, preview=True)
 
 @app.route('/.well-known/stellar.toml')
 def stellar_toml():
@@ -1495,4 +1510,6 @@ def api_heartbeat():
         
 
 if __name__ == '__main__':
+    if config.PREVIEW:
+        print(f'Preview of the admin UI: http://{config.HOST}:{config.PORT}/preview')
     app.run(host=config.HOST, port=config.PORT, debug=config.DEBUG)

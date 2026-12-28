@@ -2,7 +2,7 @@
 // derived from it, and what is kept in localStorage to survive a reload.
 
 import * as crypto from './crypto.js';
-import { postJson, postForm } from './api.js';
+import { getJson, postJson, postForm } from './api.js';
 
 const STORE = 'pintheon.session.v2';
 
@@ -15,7 +15,14 @@ const state = {
     expires: boot.session.time,
 };
 
+// In a preview the page answers its own requests from sample data.
+let sample = null;
+
 export const start = async () => {
+    if (boot.preview) {
+        sample = await import('./preview.js');
+        return;
+    }
     state.serverKey = await crypto.importServerKey(boot.session.pub);
     state.keys = await crypto.generateKeys();
     state.publicKey = await crypto.exportPublic(state.keys.publicKey);
@@ -27,9 +34,13 @@ const sessionToken = () =>
 // Fields every session request carries.
 export const credentials = async () => ({ token: await sessionToken(), client_pub: state.publicKey });
 
-export const call = async (url, fields = {}) => postForm(url, { ...(await credentials()), ...fields });
+export const call = async (url, fields = {}) =>
+    sample ? sample.request(url, fields) : postForm(url, { ...(await credentials()), ...fields });
 
-export const callJson = async (url, fields = {}) => postJson(url, { ...(await credentials()), ...fields });
+export const callJson = async (url, fields = {}) =>
+    sample ? sample.request(url, fields) : postJson(url, { ...(await credentials()), ...fields });
+
+export const get = (url) => (sample ? sample.request(url, {}) : getJson(url));
 
 const remember = async (dash) => {
     localStorage.setItem(STORE, JSON.stringify({
@@ -44,6 +55,7 @@ export const forget = () => localStorage.removeItem(STORE);
 
 // Log in with an opened keystore. Returns the dashboard data.
 export const login = async (keystore) => {
+    if (sample) return sample.request('/authorize', {});
     const generator = await crypto.importKeyPair(keystore.generator_priv, keystore.generator_pub);
     const nodeKey = await crypto.importServerKey(boot.session.generator_pub);
     const dash = await callJson('/authorize', {
@@ -59,6 +71,7 @@ export const login = async (keystore) => {
 // After a reload: pick the session up again with the stored key pair.
 // Returns the dashboard data, or null if there is nothing usable stored.
 export const restore = async () => {
+    if (sample) return boot.page === 'dashboard' ? sample.request('/dashboard_data', {}) : null;
     let stored = null;
     try {
         stored = JSON.parse(localStorage.getItem(STORE));
@@ -88,6 +101,7 @@ export const restore = async () => {
 };
 
 export const logout = async () => {
+    if (sample) return sample.request('/deauthorize', {});
     try {
         await callJson('/deauthorize');
     } finally {

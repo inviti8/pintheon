@@ -58,3 +58,33 @@ def test_unreachable_ipfs_daemon_is_reported_readably(machine, new_browser):
         del machine.create_mfs_directory
     assert response.status_code == 503
     assert 'not responding' in response.get_json()['error']
+
+
+def test_preview_is_not_served_unless_asked_for_on_the_command_line(machine, new_browser, app_module):
+    assert new_browser().get('/preview').status_code == 404
+
+    app_module.config.PREVIEW = True
+    try:
+        browser, owner = new_browser(), Client()
+        login(browser, machine, owner)
+        session = (machine.session_pub, machine.session_ends, machine.session_nonce)
+
+        response = browser.get('/preview?view=login')
+        boot = _boot(response.get_data(as_text=True))
+        assert response.status_code == 200 and boot['preview'] is True and boot['page'] == 'authorize'
+        # It hands out nothing of the node's, and leaves the live session alone.
+        assert not any(boot['session'].values())
+        assert (machine.session_pub, machine.session_ends, machine.session_nonce) == session
+    finally:
+        app_module.config.PREVIEW = False
+
+
+def test_debug_mode_does_not_switch_off_session_checks(machine, new_browser):
+    browser, owner = new_browser(), Client()
+    login(browser, machine, owner)
+    machine.DEBUG = True
+    try:
+        forged = dict(owner.form(machine), token='not-a-token')
+        assert browser.post('/dashboard_data', data=forged).status_code in (401, 403)
+    finally:
+        machine.DEBUG = False

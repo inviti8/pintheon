@@ -90,7 +90,15 @@ const Dashboard = ({ initial, onEnded }) => {
         </div>`;
 };
 
-const App = () => {
+const PREVIEW_VIEWS = ['setup', 'interrupted', 'login', 'dashboard'];
+
+const PreviewBar = () => html`
+    <div class="preview-bar">
+        <strong>Preview</strong> Sample data. Nothing is sent to the node or the network.
+        ${PREVIEW_VIEWS.map((view) => html` <a href=${'/preview?view=' + view}>${view}</a>`)}
+    </div>`;
+
+const Screen = () => {
     const [view, setView] = useState({ name: 'loading' });
 
     useEffect(() => {
@@ -118,5 +126,7 @@ const App = () => {
     }
     return html`<${Login} onLoggedIn=${(dash) => setView({ name: 'dashboard', dash })} />`;
 };
+
+const App = () => html`${session.boot.preview ? html`<${PreviewBar} />` : null}<${Screen} />`;
 
 render(html`<${App} />`, document.getElementById('app'));

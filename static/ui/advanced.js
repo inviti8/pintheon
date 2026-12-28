@@ -3,7 +3,6 @@
 
 import { html, useState, useEffect } from './vendor/preact-htm.js';
 import * as session from './session.js';
-import { getJson } from './api.js';
 import { Button, Field, Notice, Dialog, CopyButton } from './widgets.js';
 
 const STROOPS = 10000000;
@@ -127,7 +126,7 @@ const PinDialog = ({ file, update, onClose }) => {
     useEffect(() => {
         (async () => {
             try {
-                const data = await getJson('/pin_service_info');
+                const data = await session.get('/pin_service_info');
                 if (!data.success) throw new Error(data.error || 'The pinning service did not answer.');
                 setInfo(data);
                 setPrice(String(data.min_offer_price / STROOPS));

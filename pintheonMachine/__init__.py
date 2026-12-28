@@ -449,10 +449,11 @@ class PintheonMachine(object):
 
     def verify_session_token(self, b64_pub, client_token):
         """Check the session macaroon signature only (no client binding)."""
-        if self.DEBUG:
-            return True
-
-        client_mac = Macaroon.deserialize(client_token)
+        try:
+            client_mac = Macaroon.deserialize(client_token)
+        except Exception:
+            # Not a macaroon at all: refuse it like any other bad token.
+            return False
         mac = Macaroon(
             location=client_mac.location,
             identifier='PINTHEON_SESSION',

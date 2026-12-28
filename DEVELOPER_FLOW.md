@@ -25,6 +25,9 @@ uv run python pintheon.py --debug
 # Local dev without Kubo (fake IPFS data)
 uv run python pintheon.py --debug --fake-ipfs
 
+# Just look at the admin UI: sample data, no login, no Kubo, no network
+uv run python pintheon.py --preview        # then open http://127.0.0.1:5000/preview
+
 # Production mode — reads .env, binds 0.0.0.0:9999
 uv run python pintheon.py
 ```
@@ -35,6 +38,7 @@ uv run python pintheon.py
 |------|--------------|
 | `--debug` | Testnet network + contracts, Flask debug mode, binds `127.0.0.1:5000`, data stored in `~/.local/share/PINTHEON` |
 | `--fake-ipfs` | Uses fake IPFS data (no running Kubo node required) |
+| `--preview` | Implies both of the above and serves the admin UI on sample data at `/preview` |
 
 Flags can be combined:
 
@@ -82,13 +86,36 @@ uv run python pintheon.py --debug
 
 Requires a Kubo IPFS node running on `localhost:5001` (the Pintheon Docker container, or a local Kubo install).
 
-### UI/frontend work (no IPFS needed)
+### UI/frontend work (no node needed)
+
+```bash
+uv run python pintheon.py --preview
+```
+
+Open `http://127.0.0.1:5000/preview`. Every screen of the admin UI runs on sample data held in the page (`static/ui/preview.js`): no keystore, login, Kubo or network, and nothing is sent to the node. The bar at the top switches between the setup, interrupted-setup, login and dashboard screens (`/preview?view=setup` and so on). Buttons work and change the sample data until the page is reloaded.
+
+The UI has no build step. Edit a file under `static/ui/` and reload the page.
+
+`/preview` exists only when the flag is given on the command line. No environment variable enables it, it is refused inside a container, and it does not exist under gunicorn.
+
+### The real flow on testnet, without the portal
+
+```bash
+uv run python dev/launch_token.py                  # prints a launch token and key for a funded testnet account
+uv run python pintheon.py --fake-ipfs              # or without --fake-ipfs against a running Kubo
+```
+
+Open `/admin`, paste the token and key, and go through setup. This joins the testnet collective and deploys the node token for real. Set `PINTHEON_DATA_DIR` to a scratch directory to keep the test node apart from any other.
+
+Note that `--debug` skips those two on-chain steps during setup and records a fixed contract id instead; leave it off to exercise them.
+
+### Routes that need IPFS data but not a daemon
 
 ```bash
 uv run python pintheon.py --debug --fake-ipfs
 ```
 
-The dashboard loads with fake IPFS stats and dummy files. Useful for working on templates, JS, or routes that don't touch IPFS.
+The dashboard loads with fake IPFS stats and dummy files. Directory and delete calls still need a real daemon.
 
 ### Testing against mainnet contracts
 
@@ -109,10 +136,10 @@ Still runs locally with debug logging, but uses mainnet contract IDs and Stellar
 ## What Debug Mode Does NOT Change
 
 - Flask app structure, routes, and decorators
-- Authentication (macaroon tokens, access tokens, session management)
+- Authentication (macaroon tokens, access tokens, session management): debug mode does not relax any check
 - TinyDB schema and file_book structure
 - Stellar contract interactions (real testnet contracts)
-- Frontend behavior (static JS/HTML/CSS)
+- Frontend behavior (`static/ui/`)
 
 ## Production / Container
 

@@ -170,6 +170,9 @@ input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-
 
 .qr { display: block; width: 100%; max-width: 16rem; height: auto; border-radius: var(--radius); }
 
+.preview-bar { padding: 0.5rem 1rem; background: var(--warning-bg); font-size: 0.875rem; }
+.preview-bar a { margin-left: 0.75rem; }
+
 .dialog {
     width: min(32rem, calc(100vw - 2rem));
     padding: 1.5rem;
