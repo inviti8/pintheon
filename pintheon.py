@@ -987,9 +987,12 @@ def update_logo():
 @require_token_verification('client_pub', 'token', source='form')
 def update_gateway():
     host = request.form['gateway']
+    previous_public_url = PINTHEON.public_url()
     PINTHEON.url_host = host
     tx_result = PINTHEON.stellar_set_home_domain(host)
     PINTHEON._derive_gateway_host()
+    # The published description follows the node to its new address.
+    PINTHEON.stellar_toml = PINTHEON.load_stellar_toml(stale_org_urls=[previous_public_url] if previous_public_url else [])
     if '/ipfs/' in (PINTHEON.logo_url or ''):
         cid = PINTHEON.logo_url.split('/ipfs/')[-1]
         PINTHEON.logo_url = _ensure_protocol(PINTHEON.gateway_host or PINTHEON.url_host)+'/ipfs/'+cid

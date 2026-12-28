@@ -176,3 +176,34 @@ def test_remove_keeps_the_record_when_ipfs_refuses(machine):
 
     assert machine.remove_file_from_ipfs('cid4') is None
     assert records and ('gc', None) not in calls
+
+
+def test_published_address_is_public_never_the_admin_one(machine, tmp_path):
+    _node(machine, tmp_path)
+
+    # A node that only has a local address publishes none.
+    machine.url_host, machine.gateway_host = '127.0.0.1:9999', '127.0.0.1:9998'
+    machine.load_stellar_toml()
+    assert 'ORG_URL' not in _toml(machine)['DOCUMENTATION']
+
+    # A bare host written by an earlier version is corrected, not kept.
+    data = _toml(machine)
+    data['DOCUMENTATION']['ORG_URL'] = '127.0.0.1:9999'
+    with open(machine.stellar_toml_file(), 'w') as f:
+        toml.dump(data, f)
+    machine.url_host = machine.gateway_host = 'node.example.org'
+    machine.load_stellar_toml()
+    assert _toml(machine)['DOCUMENTATION']['ORG_URL'] == 'https://node.example.org'
+
+    # Moving to a new address updates it; an owner's own URL is left alone.
+    machine.url_host = machine.gateway_host = 'new.example.org'
+    machine.load_stellar_toml(stale_org_urls=['https://node.example.org'])
+    assert _toml(machine)['DOCUMENTATION']['ORG_URL'] == 'https://new.example.org'
+
+    data = _toml(machine)
+    data['DOCUMENTATION']['ORG_URL'] = 'https://my-own-site.example'
+    with open(machine.stellar_toml_file(), 'w') as f:
+        toml.dump(data, f)
+    machine.url_host = machine.gateway_host = 'third.example.org'
+    machine.load_stellar_toml(stale_org_urls=['https://new.example.org'])
+    assert _toml(machine)['DOCUMENTATION']['ORG_URL'] == 'https://my-own-site.example'

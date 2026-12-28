@@ -1405,7 +1405,19 @@ class PintheonMachine(object):
             return None
         return record['pub'] if record else None
 
-    def load_stellar_toml(self):
+    def public_url(self):
+        """Where the public reaches this node, or None while it only has a
+        local address. Never the admin address."""
+        host = getattr(self, 'gateway_host', None) or self.url_host
+        if not host:
+            return None
+        host = str(host).split('://')[-1].strip('/')
+        name = host.rsplit(':', 1)[0] if host.count(':') == 1 else host
+        if name in ('localhost', '127.0.0.1', '0.0.0.0', '[::1]', '::1'):
+            return None
+        return 'https://' + host
+
+    def load_stellar_toml(self, stale_org_urls=()):
         """Open (or create) this node's stellar.toml and bring the parts the
         node is the authority on up to date: network, account, and the
         organisation block while it is still unset."""
@@ -1415,14 +1427,14 @@ class PintheonMachine(object):
         documentation = {
             'ORG_NAME': self.node_name,
             'ORG_DBA': 'Pintheon Node',
-            'ORG_URL': self.url_host,
+            'ORG_URL': self.public_url(),
             'ORG_OFFICIAL_EMAIL': 'hi@pintheon.com',
             'ORG_SUPPORT_EMAIL': 'support@pintheon.com',
             'ORG_TWITTER': '@pintheon',
             'ORG_DESCRIPTION': self.node_descriptor,
         }
         generator = self.TOML_GEN(file_path=self.toml_dir)
-        generator.sync(documentation, self.version, self.NETWORK_PASSPHRASE, accounts)
+        generator.sync(documentation, self.version, self.NETWORK_PASSPHRASE, accounts, stale_org_urls)
         return generator
 
     def _create_shared_secret(self, b64_pub, server_priv):

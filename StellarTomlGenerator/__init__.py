@@ -83,7 +83,7 @@ class StellarTomlGenerator:
                     data['ACCOUNTS'].append(acc)
         self._write_toml_with_spacing(data)
 
-    def sync(self, documentation, version, network_passphrase, accounts):
+    def sync(self, documentation, version, network_passphrase, accounts, stale_org_urls=()):
         """Bring the file in line with what the node knows about itself while
         keeping everything else in it (currencies, subscriber directories, an
         uploaded organisation block)."""
@@ -95,6 +95,14 @@ class StellarTomlGenerator:
         current = data.get('DOCUMENTATION') or {}
         if current.get('ORG_NAME') in (None, '', 'Undefined'):
             current = {k: v for k, v in documentation.items() if v is not None}
+        # ORG_URL is the node's to keep right while it is one the node wrote:
+        # a bare host (never a valid value) or an address it has since left.
+        org_url = current.get('ORG_URL')
+        if org_url is not None and ('://' not in str(org_url) or org_url in stale_org_urls):
+            if documentation.get('ORG_URL'):
+                current['ORG_URL'] = documentation['ORG_URL']
+            else:
+                del current['ORG_URL']
         data['DOCUMENTATION'] = current
         data['VERSION'] = data.get('VERSION') or version
         data['NETWORK_PASSPHRASE'] = network_passphrase
