@@ -53,3 +53,15 @@ export const postForm = (url, fields) => {
     }
     return send(url, { body: form });
 };
+
+// For a file the node sends back, such as a database download.
+export const postBlob = async (url, body) => {
+    let response;
+    try {
+        response = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    } catch (e) {
+        throw new ApiError('Could not reach the node. Check that it is running.', 0, null);
+    }
+    if (!response.ok) return read(response);
+    return response.blob();
+};

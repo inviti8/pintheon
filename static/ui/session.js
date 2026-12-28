@@ -2,7 +2,7 @@
 // derived from it, and what is kept in localStorage to survive a reload.
 
 import * as crypto from './crypto.js';
-import { getJson, postJson, postForm } from './api.js';
+import { getJson, postJson, postForm, postBlob } from './api.js';
 
 const STORE = 'pintheon.session.v2';
 
@@ -39,6 +39,9 @@ export const call = async (url, fields = {}) =>
 
 export const callJson = async (url, fields = {}) =>
     sample ? sample.request(url, fields) : postJson(url, { ...(await credentials()), ...fields });
+
+export const callBlob = async (url, fields = {}) =>
+    sample ? sample.request(url, fields) : postBlob(url, { ...(await credentials()), ...fields });
 
 export const get = (url) => (sample ? sample.request(url, {}) : getJson(url));
 

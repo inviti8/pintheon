@@ -17,6 +17,8 @@ import mimetypes
 import shutil
 import toml
 from flask_limiter import Limiter
+import sqlite3
+from nodedata import DataStore, DataError
 from flask_limiter.util import get_remote_address
 
 app = Flask(__name__)
@@ -63,6 +65,9 @@ PINTHEON = PintheonMachine(
 )
 if PINTHEON.state == None or PINTHEON.state == 'spawned':
      PINTHEON.initialize()
+
+# The owner's own records: one SQLite file per database, beside the node's data.
+DATA = DataStore(os.path.join(config.DATA_DIR, 'databases'))
 
 ##UTILITIES###
 
@@ -1197,6 +1202,156 @@ def update_file_ipns_hashes():
     else:
         data['updated_count'] = updated
         return data, 200
+
+##DATA##
+# The owner's databases, for the Data section of the admin page. Every route
+# is a session-signed JSON POST, like the rest of the admin interface.
+
+DATA_REQUEST_LIMIT = 8 * MEGABYTE
+
+
+def data_route(action):
+    def decorator(f):
+        @require_local_access
+        @require_fields(['token', 'client_pub'], source='json')
+        @require_session_state(state='idle', active=True)
+        @require_token_verification('client_pub', 'token', source='json')
+        def checked():
+            return f(request.get_json())
+
+        def wrapper():
+            size = request.content_length
+            if size is None or size > DATA_REQUEST_LIMIT:
+                return jsonify({'error': 'That is too much to send at once.'}), 413
+            try:
+                result = checked()
+            except DataError as error:
+                return jsonify({'error': str(error)}), error.status
+            except sqlite3.Error as error:
+                print(f'Database error in /data/{action}: {error}')
+                return jsonify({'error': 'The database could not be read or changed.'}), 500
+            return result if not isinstance(result, (dict, list)) else jsonify(result)
+
+        checked.__name__ = 'data_' + action
+        app.add_url_rule('/data/' + action, endpoint='data_' + action, view_func=wrapper, methods=['POST'])
+        return f
+    return decorator
+
+
+@data_route('databases')
+def data_databases(req):
+    return {'databases': DATA.list_databases()}
+
+
+@data_route('create')
+def data_create(req):
+    return DATA.create_database(req.get('name'))
+
+
+@data_route('describe')
+def data_describe(req):
+    return DATA.describe(req.get('db'))
+
+
+@data_route('rename')
+def data_rename(req):
+    return DATA.rename_database(req.get('db'), req.get('name'))
+
+
+@data_route('delete')
+def data_delete(req):
+    DATA.delete_database(req.get('db'))
+    return {'databases': DATA.list_databases()}
+
+
+@data_route('add_sheet')
+def data_add_sheet(req):
+    sheet = DATA.add_sheet(req.get('db'), req.get('name'))
+    return dict(DATA.describe(req.get('db')), sheet=sheet)
+
+
+@data_route('rename_sheet')
+def data_rename_sheet(req):
+    DATA.rename_sheet(req.get('db'), req.get('sheet'), req.get('name'))
+    return DATA.describe(req.get('db'))
+
+
+@data_route('delete_sheet')
+def data_delete_sheet(req):
+    DATA.delete_sheet(req.get('db'), req.get('sheet'))
+    return DATA.describe(req.get('db'))
+
+
+@data_route('add_column')
+def data_add_column(req):
+    DATA.add_column(req.get('db'), req.get('sheet'), req.get('name'), req.get('type') or 'text', req.get('options'))
+    return DATA.describe(req.get('db'))
+
+
+@data_route('update_column')
+def data_update_column(req):
+    DATA.update_column(req.get('db'), req.get('sheet'), req.get('column'),
+                       name=req.get('name'), kind=req.get('type'), options=req.get('options'))
+    return DATA.describe(req.get('db'))
+
+
+@data_route('delete_column')
+def data_delete_column(req):
+    DATA.delete_column(req.get('db'), req.get('sheet'), req.get('column'))
+    return DATA.describe(req.get('db'))
+
+
+@data_route('rows')
+def data_rows(req):
+    return DATA.rows(req.get('db'), req.get('sheet'), limit=req.get('limit', 100), offset=req.get('offset', 0),
+                     sort=req.get('sort'), descending=bool(req.get('descending')),
+                     filters=req.get('filters'), search=req.get('search'))
+
+
+@data_route('apply')
+def data_apply(req):
+    return DATA.apply(req.get('db'), req.get('sheet'), updates=req.get('updates'), adds=req.get('adds'))
+
+
+@data_route('delete_rows')
+def data_delete_rows(req):
+    return {'deleted': DATA.delete_rows(req.get('db'), req.get('sheet'), req.get('ids'))}
+
+
+@data_route('import_csv')
+def data_import_csv(req):
+    text = req.get('csv')
+    if not isinstance(text, str):
+        raise DataError('The file is not a CSV file.')
+    return DATA.import_csv(req.get('db'), req.get('sheet'), text)
+
+
+@data_route('export_csv')
+def data_export_csv(req):
+    name, text = DATA.export_csv(req.get('db'), req.get('sheet'))
+    return {'name': name, 'csv': text}
+
+
+@data_route('download')
+def data_download(req):
+    handle, path = tempfile.mkstemp(suffix='.sqlite')
+    os.close(handle)
+
+    def discard():
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    try:
+        DATA.export_copy(req.get('db'), path)
+        response = send_file(path, mimetype='application/vnd.sqlite3', as_attachment=True, download_name='database.sqlite')
+    except BaseException:
+        discard()
+        raise
+    response.call_on_close(discard)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
 
 @app.route('/update_theme', methods=['POST'])
 @require_local_access

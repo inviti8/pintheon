@@ -4,6 +4,7 @@ import { Setup, Interrupted } from './setup.js';
 import { Login } from './login.js';
 import { Files } from './files.js';
 import { Apps } from './apps.js';
+import { Data } from './data.js';
 import { Settings, applyTheme } from './settings.js';
 import { Advanced } from './advanced.js';
 import { Button, Notice } from './widgets.js';
@@ -11,14 +12,18 @@ import { Button, Notice } from './widgets.js';
 const HEARTBEAT_MS = 10000;
 const SECTIONS = [
     { id: 'files', label: 'Files', view: Files },
+    { id: 'data', label: 'Data', view: Data, wide: true },
     { id: 'apps', label: 'Apps', view: Apps },
     { id: 'settings', label: 'Settings', view: Settings },
     { id: 'advanced', label: 'Advanced', view: Advanced },
 ];
 
+// The address after # is a section, then optionally a place inside it: #data/<database>.
+const place = () => window.location.hash.slice(1) || 'files';
+
 const Dashboard = ({ initial, onEnded }) => {
     const [dash, setDash] = useState(initial);
-    const [section, setSection] = useState(window.location.hash.slice(1) || 'files');
+    const [section, setSection] = useState(place());
     const [warning, setWarning] = useState(null);
     const [leaving, setLeaving] = useState(false);
 
@@ -54,7 +59,7 @@ const Dashboard = ({ initial, onEnded }) => {
     }, [ended]);
 
     useEffect(() => {
-        const onHash = () => setSection(window.location.hash.slice(1) || 'files');
+        const onHash = () => setSection(place());
         window.addEventListener('hashchange', onHash);
         return () => window.removeEventListener('hashchange', onHash);
     }, []);
@@ -69,7 +74,8 @@ const Dashboard = ({ initial, onEnded }) => {
         window.location.reload();
     };
 
-    const current = SECTIONS.find((s) => s.id === section) || SECTIONS[0];
+    const [sectionId, ...rest] = section.split('/');
+    const current = SECTIONS.find((s) => s.id === sectionId) || SECTIONS[0];
     const View = current.view;
 
     return html`
@@ -86,8 +92,8 @@ const Dashboard = ({ initial, onEnded }) => {
                 <${Button} kind="quiet" busy=${leaving} onClick=${logout}>Log out<//>
             </header>
             <${Notice} kind="warning">${warning}<//>
-            <main class="content">
-                <${View} dash=${dash} refresh=${refresh} update=${setDash} />
+            <main class=${current.wide && rest.length ? 'content wide' : 'content'}>
+                <${View} dash=${dash} refresh=${refresh} update=${setDash} path=${rest.join('/')} />
             </main>
         </div>`;
 };

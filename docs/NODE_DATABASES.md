@@ -1,6 +1,6 @@
 # Node databases: design
 
-Status: draft. Nothing here is built. Decisions taken so far are listed at the end.
+Status: stage 1 is built (see "What exists today"). Stages 2 and 3 are design only. Decisions taken so far are listed at the end.
 
 ## What this is for
 
@@ -18,6 +18,22 @@ The owner manages all of it in the node's own interface, in a section beside Fil
 - **Nothing is open until the owner opens it.** A new database is private.
 - **A page holds no secrets.** Anything a public page can do, any visitor can do without the page. Security therefore lives in what the node allows, never in what the page hides.
 - **Agents work locally.** Agents reach the node through Metavinci's MCP server, on the same computer only. Nothing for agents is exposed to the internet.
+
+## What exists today
+
+Stage 1, for the owner only, in the Data section of the admin page:
+
+- Databases, sheets and columns can be created, renamed and deleted.
+- Column types: text, long text, number, yes/no, date, date and time, one of a list. Changing a column's type goes ahead only if every value already in it fits.
+- The grid: one click selects a cell, typing or a double click edits it, Enter and Tab save and move, arrow keys move, Delete clears, a blank last row adds a row, and a block pasted from a spreadsheet fills cells and adds rows as one all-or-nothing step.
+- Search, sort and filter per column, sums of number columns, 200 rows to a page.
+- CSV import and export, and download of the database file.
+- A copy of each database is kept from before the first change of each day, for the last seven days it changed.
+- Preview mode (`--preview`) has sample databases.
+
+Not built yet from the sections below: the "link to another row" and "file" column types, selecting a range of cells, restoring a snapshot from the interface (the copies are on disk under `databases/snapshots`), limits the owner can adjust, and everything in stages 2 and 3.
+
+The owner's interface talks to the node with the same session-signed JSON POSTs as the rest of the admin page, one per action (`POST /data/rows`, `/data/apply` and so on). The table under "The API" describes what keys and pages will use in stages 2 and 3.
 
 ## What it is not
 
@@ -195,7 +211,7 @@ Limits per visitor need the visitor's real address, and the node cannot trust th
 | A. Local-only public port | Publish the public port on this machine only, then believe the forwarded address | Other devices at home lose direct access to the gateway; any local program is still trusted |
 | B. Signed address | The tunnel client signs the visitor address with a secret shared with the node | A little code in Metavinci and in the node; home network access is kept |
 
-Recommendation: B. Until it exists, page passes and global ceilings still protect the computer, but one determined visitor could use up a sheet's allowance.
+Option A was chosen and is in place on the Metavinci side (as reported from that session): both ports are published on this machine only, and on the public port the node's web server now passes on the visitor address the tunnel reports. What follows from A: other devices on the home network cannot reach the gateway directly, any program on the same machine can claim any address, and the tunnel server is trusted to report addresses truthfully. Option B is not built and remains available if those turn out to matter.
 
 ## Backups
 
@@ -225,6 +241,7 @@ PocketBase is one binary with SQLite, an admin screen, visitor accounts, access 
 | Agents | Through Metavinci's MCP server, on the host machine only. |
 | Order of work | Stages 1 and 2 first; public access after. |
 | Interface | Spreadsheet-like, in spreadsheet words. |
+| Visitor's address | Option A: public port local-only, forwarded address believed. Built on the Metavinci side. |
 | Linking a page | A link recorded on the node plus one fixed script line in the page. Re-pinning only as the optional "Add it for me". |
 | Keys | The new limited keys replace today's app access tokens. Glasswing and Metavinci's MCP server both use them. |
 
@@ -236,7 +253,6 @@ PocketBase is one binary with SQLite, an admin screen, visitor accounts, access 
 
 ## Not yet checked
 
-- The SQLite version in the image (renaming and deleting columns need a reasonably recent one).
-- How the grid performs with a hundred thousand rows in the no-build interface. It will need server-side paging and probably row virtualisation.
+- How a sheet with a hundred thousand rows behaves. Paging is done by the node, 200 rows at a time, but search and sort on a sheet that size have not been timed.
 - Whether one worker process handles a slow export without stalling the interface.
 - Whether turning off gateway fetching affects anything the network relies on, such as serving files the node was paid to pin (those it holds, so it should not).

@@ -89,8 +89,8 @@ export const formatSize = (value) => {
     return size.toFixed(size < 10 ? 1 : 0) + ' ' + units[unit];
 };
 
-export const download = (text, filename) => {
-    const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+export const download = (content, filename, type = 'application/json') => {
+    const url = URL.createObjectURL(content instanceof Blob ? content : new Blob([content], { type }));
     const link = document.createElement('a');
     link.href = url;
     link.download = filename;
