@@ -28,7 +28,8 @@ uv run python pintheon.py --debug --fake-ipfs
 # Just look at the admin UI: sample data, no login, no Kubo, no network
 uv run python pintheon.py --preview        # then open http://127.0.0.1:5000/preview
 
-# Production mode — reads .env, binds 0.0.0.0:9999
+# Without debug logging: reads .env, listens on 127.0.0.1:9999. Still the
+# development server: see "Production / Container" for a node others can reach
 uv run python pintheon.py
 ```
 
@@ -67,7 +68,7 @@ All settings are driven by `config.py`, which reads in this order:
 | `PINTHEON_IPFS_PATH` | `${DATA_DIR}/ipfs` | `${DATA_DIR}/ipfs` | IPFS repo path |
 | `PINTHEON_IPFS_DAEMON` | `http://127.0.0.1:5001` | `http://127.0.0.1:5001` | Kubo RPC URL |
 | `PINTHEON_PORT` | `5000` | `9999` | Flask listen port |
-| `PINTHEON_HOST` | `127.0.0.1` | `0.0.0.0` | Flask bind address |
+| `PINTHEON_HOST` | `127.0.0.1` | `127.0.0.1` | Address `python pintheon.py` listens on. Leave it: that server is plain HTTP with the admin and public routes on one port, so it is for this machine only |
 | `PINTHEON_ADMIN_HOSTS` | none | none | Extra names the admin interface answers to, comma separated. It always answers to `localhost`, `127.0.0.1`, `::1` and `local.pintheon.com`, and refuses every other Host |
 | `PINTHEON_SITE_MAX_MB` | `4096` | `4096` | Most an uploaded website may expand to |
 | `PINTHEON_SITE_MAX_FILES` | `100000` | `100000` | Most files an uploaded website may hold |
@@ -147,16 +148,13 @@ Still runs locally with debug logging, but uses mainnet contract IDs and Stellar
 
 ## Production / Container
 
+A node that anyone else can reach runs gunicorn behind nginx, as the container image (the `pintheon_image_gen` repository) does:
+
 ```bash
-# Direct Flask (reads .env)
-uv run python pintheon.py
-
-# Gunicorn
-uv run gunicorn --workers 1 --bind unix:pintheon.sock wsgi:app
-
-# Container startup (startup.sh sets env vars, uses system Python)
-exec python3 pintheon.py
+uv run gunicorn --workers 1 --timeout 1800 --bind unix:pintheon.sock wsgi:app
 ```
+
+nginx in front of it is what provides TLS and what keeps the admin interface (port 9999) apart from what visitors see (port 9998). `python pintheon.py` has neither, and is for development on your own machine.
 
 Container environments are auto-detected (`/.dockerenv` or `APPTAINER_CONTAINER` env var). Data defaults to `/home/pintheon/data` inside containers.
 

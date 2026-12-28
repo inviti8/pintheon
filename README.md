@@ -88,7 +88,7 @@ For development on a Linux VM:
    pip install -r requirements.txt
    ```
 
-2. **Start Application** (uses platformdirs defaults)
+2. **Start Application** (uses platformdirs defaults; listens on this machine only, at http://127.0.0.1:9999)
    ```bash
    python3 pintheon.py
    ```

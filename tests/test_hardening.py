@@ -155,3 +155,11 @@ def test_the_upload_route_hands_ipfs_a_stream(node, machine, monkeypatch):
     with node.app.test_request_context('/upload', method='POST', data={'file': (io.BytesIO(b'streamed!'), '../a.bin')}):
         node._handle_upload([], node.request)
     assert sent['files'] == [('a.bin', b'streamed!')]
+
+
+def test_the_development_server_stays_on_this_machine_by_default(node, monkeypatch):
+    import importlib
+    monkeypatch.delenv('PINTHEON_HOST', raising=False)
+    monkeypatch.setattr(importlib.import_module('dotenv'), 'load_dotenv', lambda *a, **k: False)
+    source = open(node.config.__file__, encoding='utf-8').read()
+    assert "os.getenv('PINTHEON_HOST', '127.0.0.1')" in source and '0.0.0.0' not in source

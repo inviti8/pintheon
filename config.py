@@ -84,7 +84,10 @@ CUSTOM_HOMEPAGE_PATH = os.path.join(DATA_DIR, 'custom_homepage')
 
 IPFS_DAEMON = os.getenv('PINTHEON_IPFS_DAEMON', 'http://127.0.0.1:5001')
 PORT = int(os.getenv('PINTHEON_PORT', '5000' if DEBUG else '9999'))
-HOST = os.getenv('PINTHEON_HOST', '127.0.0.1' if DEBUG else '0.0.0.0')
+# 'python pintheon.py' is Flask's own server: plain HTTP, with the admin and
+# public routes on one port. That is for this machine only. A node people can
+# reach runs gunicorn behind nginx, which never uses this address.
+HOST = os.getenv('PINTHEON_HOST', '127.0.0.1')
 
 
 # Names the admin interface answers to, besides this machine's own. Anything
