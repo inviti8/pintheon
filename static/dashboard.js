@@ -269,6 +269,7 @@ const authorize = async (prms) => {
         'client_pub': window.constants.CLIENT_PUBLIC_KEY,
         'auth_token': authToken.serialize(),
         'generator_pub': await exportKey(window.fn.generator_keys.publicKey),
+        'vault_key': await deriveVaultKey(window.constants.SERVER_GENERATOR_PUBLIC_KEY, window.fn.generator_keys.privateKey),
     };
 
     window.fn.call(body, '/authorize', on_authorized);

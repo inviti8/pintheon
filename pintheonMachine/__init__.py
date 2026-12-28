@@ -94,6 +94,14 @@ TX_POLL_INTERVAL = 3
 PENDING_TX_MAX_AGE = 900
 
 
+VAULT_KEY_CONTEXT = 'pintheon-vault-v1|'
+
+
+class NodeLockedError(Exception):
+    """The node's secrets are sealed and the owner has not unlocked them since
+    this process started."""
+
+
 class NodeSetupError(Exception):
     """A step of establishing the node failed; the message is safe to show."""
 
@@ -247,6 +255,10 @@ class PintheonMachine(object):
         self._client_session_pub = None
         self._client_generator_pub = None
         self._seed = None
+        # Key that opens the sealed secrets (Stellar secret, node key). It is
+        # derived from the owner's keystore, never written to disk, and only
+        # held in memory once the owner has logged in.
+        self._vault_key = None
 
         # Use platformdirs for additional data storage if needed
         self._dirs = PlatformDirs('PINTHEON', 'HVYM Network', ensure_exists=True)
@@ -580,7 +592,8 @@ class PintheonMachine(object):
         keypair = self._new_keypair()
         self.node_priv = keypair['priv']
         self.node_pub = keypair['pub']
-        data = {'id': 'NODE_KEYS', 'pub': self.node_pub, 'priv' : self.serialize_private_key(self.node_priv), 'client_pub': None, 'root_token' : None}
+        # The private key is only written once it can be sealed (_create_root_token).
+        data = {'id': 'NODE_KEYS', 'pub': self.node_pub, 'priv_sealed': None, 'client_pub': None, 'root_token' : None}
         self._open_db()
         self._update_table_doc(self.node_keys, data)
         self.db.close()
@@ -591,6 +604,72 @@ class PintheonMachine(object):
 
     def generate_shared_node_secret(self):
         return self._create_shared_secret(self._client_node_pub, self.node_priv)
+
+    # -------- SEALED SECRETS --------
+    # The Stellar secret and the node's private key are stored encrypted with
+    # a key derived from the ECDH secret between the node key and the owner's
+    # keystore key. The node can only compute that secret while it holds its
+    # private key, which is itself sealed, so what is on disk cannot be opened
+    # without the keystore. The browser derives the same key at login.
+
+    @staticmethod
+    def _vault_key_from_shared_secret(shared_secret_b64):
+        digest = hashlib.sha256((VAULT_KEY_CONTEXT + shared_secret_b64).encode('utf-8')).digest()
+        return base64.urlsafe_b64encode(digest)
+
+    def _seal(self, text):
+        if self._vault_key is None:
+            raise NodeLockedError('The node is locked')
+        return Fernet(self._vault_key).encrypt(text.encode('utf-8')).decode('utf-8')
+
+    def _unseal(self, sealed, key=None):
+        key = key or self._vault_key
+        if key is None:
+            raise NodeLockedError('The node is locked')
+        return Fernet(key).decrypt(sealed.encode('utf-8')).decode('utf-8')
+
+    def _stellar_record(self):
+        self._open_db()
+        record = self.stellar_book.get(doc_id=1)
+        self.db.close()
+        return record
+
+    def is_sealed(self):
+        record = self._stellar_record()
+        return bool(record and record.get('priv_sealed'))
+
+    def is_unlocked(self):
+        return self._vault_key is not None
+
+    def unlock(self, client_key_b64):
+        """Open the sealed secrets with the key the owner's browser derived.
+        Returns False if the key is wrong."""
+        try:
+            key = base64.urlsafe_b64encode(base64.b64decode(client_key_b64, validate=True))
+        except Exception:
+            return False
+        if self._vault_key is not None:
+            return hmac.compare_digest(key, self._vault_key)
+        record = self._stellar_record()
+        if not record or not record.get('priv_sealed'):
+            return False
+        try:
+            self._unseal(record['priv_sealed'], key)
+        except Exception:
+            return False
+        self._vault_key = key
+        return True
+
+    def _open_vault_with_node_key(self):
+        """Derive the vault key on the node. Only possible while the node's
+        private key is in memory, which is during setup."""
+        self._vault_key = self._vault_key_from_shared_secret(self.generate_shared_node_secret())
+
+    def _seal_node_key(self):
+        sealed = self._seal(self.serialize_private_key(self.node_priv))
+        self._open_db()
+        self.node_keys.update({'priv_sealed': sealed}, Query().id == 'NODE_KEYS')
+        self.db.close()
 
     def pem_format(self, base64_string, type='PUBLIC KEY'):
         header = f"-----BEGIN {type}-----"
@@ -619,7 +698,8 @@ class PintheonMachine(object):
         return arr[1]
     
     def establish_data(self):
-        return {'node_id': self.uid, 'node_pub': self.node_pub, 'root_token': self.root_token, 'master_key': self.master_key}
+        # Nothing secret: this is copied into the keystore file the owner downloads.
+        return {'node_id': self.uid, 'node_pub': self.node_pub}
     
     def token_send(self, token_id, recieving_address, amount):
         token = Opus(token_id, self.soroban_rpc_url, self.NETWORK_PASSPHRASE)
@@ -1323,28 +1403,11 @@ class PintheonMachine(object):
             return None
         return record['pub'] if record else None
 
-    def _migrate_stellar_toml(self):
-        """Earlier versions kept the node's stellar.toml in the code's static
-        directory. Carry it over once, unless it is still the blank template."""
-        target = self.stellar_toml_file()
-        legacy = os.path.join(self.static_path, 'stellar.toml')
-        if os.path.exists(target) or not os.path.exists(legacy):
-            return
-        if os.path.abspath(legacy) == os.path.abspath(target):
-            return
-        try:
-            data = toml.load(legacy)
-        except Exception:
-            return
-        if data.get('ACCOUNTS') or data.get('CURRENCIES') or data.get('SUBSCRIBER_DIRECTORIES'):
-            shutil.copyfile(legacy, target)
-
     def load_stellar_toml(self):
         """Open (or create) this node's stellar.toml and bring the parts the
         node is the authority on up to date: network, account, and the
         organisation block while it is still unset."""
         os.makedirs(self.toml_dir, exist_ok=True)
-        self._migrate_stellar_toml()
         account = self._stellar_public_key()
         accounts = [account] if account else []
         documentation = {
@@ -1376,6 +1439,7 @@ class PintheonMachine(object):
         token = Query()
         self.node_keys.update({'root_token': self.root_token}, token.id == 'NODE_KEYS')
         self.db.close()
+        self._seal_node_key()
 
     def _create_auth_token(self):
         mac = Macaroon(
@@ -1393,8 +1457,10 @@ class PintheonMachine(object):
          self.stellar_keypair = Keypair.from_secret(seed)
          self.stellar_25519_keypair = Stellar25519KeyPair(self.stellar_keypair)
 
-         keypair = { 'name': self.node_name, 'pub': self.stellar_keypair.public_key, 'priv': self.stellar_keypair.secret, '25519_pub' : self.stellar_25519_keypair.public_key() }
+         keypair = { 'name': self.node_name, 'pub': self.stellar_keypair.public_key, 'priv_sealed': self._seal(self.stellar_keypair.secret), '25519_pub' : self.stellar_25519_keypair.public_key() }
          self._open_db()
+         # One node, one account: a retried setup replaces the earlier attempt.
+         self.stellar_book.truncate()
          self.stellar_book.insert(keypair)
          self.db.close()
 
@@ -1411,7 +1477,7 @@ class PintheonMachine(object):
          self._open_db()
          keypair = self.stellar_book.get(doc_id=1)
          self.db.close()
-         self.stellar_keypair = Keypair.from_secret(keypair['priv'])
+         self.stellar_keypair = Keypair.from_secret(self._unseal(keypair['priv_sealed']))
          self.stellar_25519_keypair = Stellar25519KeyPair(self.stellar_keypair)
          self._ensure_wallet_qr_codes()
          
@@ -1519,6 +1585,7 @@ class PintheonMachine(object):
     @property
     def create_new_node(self):
         print('creating new node...')
+        self._open_vault_with_node_key()
         self._create_stellar_keypair_from_seed(self._seed)
 
         if self.stellar_account != None and self.stellar_xlm_balance() >= self.XLM_REQUIRED_START_BALANCE:
@@ -1566,7 +1633,8 @@ class PintheonMachine(object):
         node_data = self._get_node_data()
         customization = self._get_customization()
         self.node_pub = node_keys['pub']
-        self.node_priv = self.deserialize_private_key(node_keys['priv'])
+        # The node key stays sealed; it is not needed again after setup.
+        self.node_priv = None
         self.root_token = node_keys['root_token']
         self._client_node_pub = node_keys['client_pub']
         self.node_name = node_data['node_name']

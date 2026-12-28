@@ -678,7 +678,7 @@ def establish():
 @app.route('/authorize', methods=['POST'])
 @limiter.limit("10 per minute")
 @require_local_access
-@require_fields(['token', 'client_pub', 'auth_token', 'generator_pub'], source='json')
+@require_fields(['token', 'client_pub', 'auth_token', 'generator_pub', 'vault_key'], source='json')
 def authorize():
     data = request.get_json()
     if not PINTHEON.state == 'idle':
@@ -691,6 +691,10 @@ def authorize():
     # (verify_generator) is what authenticates, and it lets the owner log in
     # from a new browser, replacing whichever client held the session before.
     if not PINTHEON.token_not_expired(data['client_pub'], data['token']) or not PINTHEON.verify_session_token(data['client_pub'], data['token']) or not PINTHEON.verify_generator(data['generator_pub'], data['auth_token']):
+        raise Unauthorized()
+    # The keystore-derived key opens the node's sealed secrets. It also proves
+    # possession of the keystore itself, which the stored root token cannot.
+    if not PINTHEON.unlock(data['vault_key']):
         raise Unauthorized()
     else:
         client_id = PINTHEON.bind_session_client(data['client_pub'])

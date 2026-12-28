@@ -381,6 +381,14 @@ const generateSharedSecret = async (serverPub, clientPriv) => {
     }
 };
 
+// The key that opens the node's sealed secrets. Only the keystore holder can
+// derive it; the node computes the same value once, during setup.
+const deriveVaultKey = async (serverPub, clientPriv) => {
+    const secret = await generateSharedSecret(serverPub, clientPriv);
+    const digest = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode('pintheon-vault-v1|' + secret));
+    return ab_to_b64(digest);
+};
+
 const generateSharedKey = async (serverPub, clientPriv) => {
     try {
 

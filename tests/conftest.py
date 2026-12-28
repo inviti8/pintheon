@@ -7,6 +7,9 @@ import sys
 import tempfile
 
 import pytest
+import hashlib
+
+from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from pymacaroons import Macaroon
@@ -39,6 +42,7 @@ def _reset(machine):
     machine.session_client_id = None
     machine.auth_nonce = None
     machine.auth_token = None
+    machine._vault_key = None
     machine._client_session_pub = None
     machine.active_page = 'authorize'
     machine.stellar_keypair = object()
@@ -70,6 +74,11 @@ def _build_machine():
         identifier='PINTHEON_GENERATOR',
         key=machine.generate_shared_node_secret(),
     ).serialize()
+
+    # the sealed Stellar secret, as setup would have stored it
+    vault_key = RealMachine._vault_key_from_shared_secret(machine.generate_shared_node_secret())
+    sealed = Fernet(vault_key).encrypt(b'not-a-real-secret').decode('utf-8')
+    machine._stellar_record = lambda: {'pub': 'GNODE', 'priv_sealed': sealed}
 
     # pending-transaction store, kept in memory
     machine._pending = []
@@ -124,6 +133,11 @@ class Client:
         mac.add_first_party_caveat('nonce == ' + machine.session_nonce)
         return mac.serialize()
 
+    def vault_key(self, machine):
+        """What the browser derives from the keystore to unlock the node."""
+        digest = hashlib.sha256(('pintheon-vault-v1|' + self._secret(machine.node_pub)).encode('utf-8')).digest()
+        return base64.b64encode(digest).decode('utf-8')
+
     def form(self, machine, **extra):
         return {'token': self.session_token(machine), 'client_pub': self.pub, **extra}
 
@@ -161,5 +175,6 @@ def login(browser, machine, session_client, keystore=None):
         'client_pub': session_client.pub,
         'auth_token': keystore.keystore_proof(machine),
         'generator_pub': keystore.pub,
+        'vault_key': keystore.vault_key(machine),
     }
     return browser.post('/authorize', json=body), body

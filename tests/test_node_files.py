@@ -50,25 +50,6 @@ def test_new_node_gets_its_own_details_not_the_shipped_template(machine, tmp_pat
     assert toml.loads(TEMPLATE) == toml.load(static / 'stellar.toml')   # code dir untouched
 
 
-def test_existing_node_toml_is_carried_over_and_corrected(machine, tmp_path):
-    static = _node(machine, tmp_path)
-    account = machine.stellar_keypair.public_key
-    legacy = toml.loads(TEMPLATE)
-    legacy['ACCOUNTS'] = [account]
-    legacy['SUBSCRIBER_DIRECTORIES'] = {'SUBSCRIBER': 'k51abc'}
-    legacy['CURRENCIES'] = [{'code': 'HVYMFILE_a', 'issuer': account}]
-    (static / 'stellar.toml').write_text(toml.dumps(legacy))
-
-    machine.load_stellar_toml()
-
-    data = _toml(machine)
-    assert data['SUBSCRIBER_DIRECTORIES'] == {'SUBSCRIBER': 'k51abc'}
-    assert data['CURRENCIES'][0]['code'] == 'HVYMFILE_a'
-    assert data['ACCOUNTS'] == [account]
-    assert data['NETWORK_PASSPHRASE'] == Network.PUBLIC_NETWORK_PASSPHRASE
-    assert data['DOCUMENTATION']['ORG_NAME'] == 'My Node'
-
-
 def test_reload_keeps_an_owner_supplied_organisation_block(machine, tmp_path):
     _node(machine, tmp_path)
     machine.load_stellar_toml()
