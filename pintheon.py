@@ -456,7 +456,8 @@ def root():
     homepage_type = str(PINTHEON.homepage_type).lower()
     if (homepage_type == '1' or homepage_type == 'ipfs-hash') and PINTHEON.homepage_hash != 'none' and PINTHEON.file_hash_exists(PINTHEON.homepage_hash, 'text/html'):
         print(f"Using IPFS hash: {PINTHEON.homepage_hash}")
-        home = _ensure_protocol(PINTHEON.url_host)+'/ipfs/'+PINTHEON.homepage_hash
+        # Files are served by the public gateway, not the admin address.
+        home = _ensure_protocol(PINTHEON.gateway_host or PINTHEON.url_host)+'/ipfs/'+PINTHEON.homepage_hash
         return redirect(home)
     
     # Try to serve from custom_homepage directory if it exists

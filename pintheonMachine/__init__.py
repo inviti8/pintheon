@@ -122,10 +122,14 @@ class PintheonMachine(object):
                 'mainnet_soroban_server': MAINNET_SOROBAN_SERVER,
                 'mainnet_horizon_server': MAINNET_HORIZON_SERVER
                 }
-            with open(self.config_path, 'w') as configfile:
+            # Holds the key to the database: readable by the node's own user only.
+            descriptor = os.open(self.config_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(descriptor, 'w') as configfile:
                 self.config.write(configfile)
         else:
             self.config.read(self.config_path)
+        self._keep_private(self.config_path)
+        self._keep_private(Path(db_path).parent, 0o700)
 
         self.uid = self.config.get('Init', 'uid')
         self.version = "0.0.1"
@@ -1764,8 +1768,21 @@ class PintheonMachine(object):
         else:
             table.update(data)
 
+    @staticmethod
+    def _keep_private(path, mode=0o600):
+        """Close a file or directory to other users. Best effort: a path the
+        node does not own (or a platform without these modes) is left as is."""
+        try:
+            if os.path.exists(path):
+                os.chmod(path, mode)
+        except OSError:
+            pass
+
     def _open_db(self):
+        created = not os.path.exists(self.db_path)
         self.db = TinyDB(encryption_key=self.master_key, path=self.db_path, storage=tae.EncryptedJSONStorage)
+        if created:
+            self._keep_private(self.db_path)
         self.state_data = self.db.table('state_data')
         self.node_data = self.db.table('node_data')
         self.node_keys = self.db.table('node_keys')

@@ -88,7 +88,9 @@ HOST = os.getenv('PINTHEON_HOST', '127.0.0.1' if DEBUG else '0.0.0.0')
 
 
 # --- Ensure directories exist ---
-for _d in [DATA_DIR, IPFS_PATH, DB_PATH, CUSTOM_HOMEPAGE_PATH]:
+# The IPFS repository belongs to Kubo, which creates it; Pintheon only talks to
+# the daemon over HTTP and never touches the repository itself.
+for _d in [DATA_DIR, DB_PATH, CUSTOM_HOMEPAGE_PATH]:
     try:
         os.makedirs(_d, exist_ok=True)
     except (OSError, PermissionError) as _e:
