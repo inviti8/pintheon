@@ -18,7 +18,10 @@ import shutil
 import toml
 from flask_limiter import Limiter
 import sqlite3
+import json
+import re
 from nodedata import DataStore, DataError
+from nodedata.registry import Registry, allows_files, allows_database, database_level, HOMEPAGE
 from flask_limiter.util import get_remote_address
 
 app = Flask(__name__)
@@ -68,6 +71,8 @@ if PINTHEON.state == None or PINTHEON.state == 'spawned':
 
 # The owner's own records: one SQLite file per database, beside the node's data.
 DATA = DataStore(os.path.join(config.DATA_DIR, 'databases'))
+# Keys for apps and agents, and which page uses which database.
+REGISTRY = Registry(os.path.join(config.DATA_DIR, 'databases', 'registry.sqlite'))
 
 ##UTILITIES###
 
@@ -239,6 +244,39 @@ def _handle_upload(required, request, is_logo=False, is_bg_img=False, encrypted=
     else:
         return ipfs_response
     
+def _refuse(message, status):
+    abort(make_response(jsonify({'error': message}), status))
+
+
+def _presented_key(allow_query=False, allow_form=True):
+    """The key sent with this request, if it is a working one. Apps send it as
+    'Authorization: Bearer pk_...' or in the form field access_token."""
+    header = request.headers.get('Authorization', '')
+    secret = header[7:].strip() if header.startswith('Bearer ') else None
+    if not secret and allow_form:
+        secret = request.form.get('access_token')
+    if not secret and allow_query:
+        secret = request.args.get('token')
+    return REGISTRY.check(secret)
+
+
+def _file_key_refusal(need, allow_query=False):
+    """None if the request carries a key that may read or write files,
+    otherwise the answer to send back."""
+    key = _presented_key(allow_query)
+    if key is None:
+        return jsonify({'error': 'A valid key is needed.'}), 401
+    if not allows_files(key, need):
+        return jsonify({'error': 'This key is not allowed to do that.'}), 403
+    return None
+
+
+def _key_for_files(need):
+    refusal = _file_key_refusal(need)
+    if refusal is not None:
+        abort(make_response(*refusal))
+
+
 def _session_form_authorized():
     """Session check for routes that also accept an access token.
 
@@ -796,25 +834,18 @@ def upload():
 @app.route('/api_upload', methods=['POST'])
 @cross_origin()
 @require_local_access
-@require_fields(['access_token'], source='form')
 def api_upload():
-    token = request.form['access_token']
-    encrypted = request.form['encrypted']
+    _key_for_files('write')
+    encrypted = request.form.get('encrypted', 'false')
     mfs_directory = request.form.get('directory', None)
-    if not PINTHEON.authorize_access_token(token):
-        abort(403)
-    else:
-        required = ['access_token']
-        return _handle_upload(required=required, request=request, is_logo=False, is_bg_img=False, encrypted=encrypted, return_file_info=True, mfs_directory=mfs_directory)
+    return _handle_upload(required=[], request=request, is_logo=False, is_bg_img=False, encrypted=encrypted, return_file_info=True, mfs_directory=mfs_directory)
 
 @app.route('/api_create_directory', methods=['POST'])
 @cross_origin()
 @require_local_access
-@require_fields(['access_token', 'name'], source='form')
+@require_fields(['name'], source='form')
 def api_create_directory():
-    token = request.form['access_token']
-    if not PINTHEON.authorize_access_token(token):
-        abort(403)
+    _key_for_files('write')
 
     name = request.form['name']
     if not name or name.strip() == '':
@@ -830,11 +861,8 @@ def api_create_directory():
 @app.route('/api_list_directories', methods=['POST'])
 @cross_origin()
 @require_local_access
-@require_fields(['access_token'], source='form')
 def api_list_directories():
-    token = request.form['access_token']
-    if not PINTHEON.authorize_access_token(token):
-        abort(403)
+    _key_for_files('read')
 
     directories = PINTHEON.list_mfs_directories('/')
     return jsonify({'directories': directories}), 200
@@ -842,12 +870,10 @@ def api_list_directories():
 @app.route('/api_get_directory_ipns', methods=['POST'])
 @cross_origin()
 @require_local_access
-@require_fields(['access_token', 'directory'], source='form')
+@require_fields(['directory'], source='form')
 def api_get_directory_ipns():
     """Get the IPNS hash for a specific MFS directory."""
-    token = request.form['access_token']
-    if not PINTHEON.authorize_access_token(token):
-        abort(403)
+    _key_for_files('read')
 
     directory = request.form['directory']
     ipns_hash = PINTHEON.get_directory_ipns_hash(directory)
@@ -859,12 +885,9 @@ def api_get_directory_ipns():
 @app.route('/api_list_ipns_keys', methods=['POST'])
 @cross_origin()
 @require_local_access
-@require_fields(['access_token'], source='form')
 def api_list_ipns_keys():
     """List all IPNS keys on this node."""
-    token = request.form['access_token']
-    if not PINTHEON.authorize_access_token(token):
-        abort(403)
+    _key_for_files('read')
 
     keys = PINTHEON.list_ipns_keys()
     return jsonify({'keys': keys}), 200
@@ -876,11 +899,10 @@ def api_list_ipns_keys():
 def api_publish_directory():
     """Manually publish an MFS directory to IPNS.
 
-    Accepts an access token (API clients) or a session token (the dashboard).
+    Accepts a key (apps) or a session token (the dashboard).
     """
-    if 'access_token' in request.form:
-        if not PINTHEON.authorize_access_token(request.form['access_token']):
-            abort(403)
+    if 'access_token' in request.form or request.headers.get('Authorization'):
+        _key_for_files('write')
     elif not _session_form_authorized():
         abort(403)
 
@@ -925,11 +947,8 @@ def list_directories():
 @app.route('/api/upload_folder', methods=['POST'])
 @cross_origin()
 @require_local_access
-@require_fields(['access_token'], source='form')
 def api_upload_folder():
-    token = request.form['access_token']
-    if not PINTHEON.authorize_access_token(token):
-        abort(403)
+    _key_for_files('write')
     
     if 'files[]' not in request.files:
         return jsonify({'error': 'No files provided'}), 400
@@ -1140,42 +1159,6 @@ def add_to_namespace():
     else:
         return ipfs_response
 
-@app.route('/add_access_token', methods=['POST'])
-@require_local_access
-@require_fields(['token', 'client_pub', 'name', 'stellar_25519_pub', 'timestamped', 'timestamp'], source='form')
-@require_session_state(state='idle', active=True)
-@require_token_verification('client_pub', 'token', source='form')
-def add_access_token():
-    name = request.form['name']
-    timestamped = request.form['timestamped']
-    timestamp = int(request.form['timestamp'])
-
-    if timestamped == 'true':
-        timestamped = True
-    else:
-        timestamped = False
-
-    stellar_25519_pub = request.form['stellar_25519_pub']
-    token = PINTHEON.add_access_token(name, stellar_25519_pub, timestamped=timestamped, timestamp=timestamp)
-    if token is None:
-        return jsonify({'error': 'Cannot create new access token'}), 400
-    else:
-        return jsonify({'access_token': token}), 200
-
-@app.route('/remove_access_token', methods=['POST'])
-@require_local_access
-@require_fields(['token', 'client_pub', 'stellar_25519_pub'], source='form')
-@require_session_state(state='idle', active=True)
-@require_token_verification('client_pub', 'token', source='form')
-def remove_access_token():
-    stellar_25519_pub = request.form['stellar_25519_pub']
-    PINTHEON.remove_access_token(stellar_25519_pub)
-    data = PINTHEON.get_dashboard_data()
-    if data is None:
-        return jsonify({'error': 'Cannot get dash data'}), 400
-    else:
-        return data, 200
-
 @app.route('/dashboard_data', methods=['POST'])
 @require_local_access
 @require_fields(['token', 'client_pub'], source='form')
@@ -1210,6 +1193,13 @@ def update_file_ipns_hashes():
 DATA_REQUEST_LIMIT = 8 * MEGABYTE
 
 
+def _too_large():
+    if (request.content_length or 0) > DATA_REQUEST_LIMIT:
+        return True
+    # A body of unknown length could be any size.
+    return request.content_length is None and 'Transfer-Encoding' in request.headers
+
+
 def data_route(action):
     def decorator(f):
         @require_local_access
@@ -1220,8 +1210,7 @@ def data_route(action):
             return f(request.get_json())
 
         def wrapper():
-            size = request.content_length
-            if size is None or size > DATA_REQUEST_LIMIT:
+            if _too_large():
                 return jsonify({'error': 'That is too much to send at once.'}), 413
             try:
                 result = checked()
@@ -1261,6 +1250,7 @@ def data_rename(req):
 @data_route('delete')
 def data_delete(req):
     DATA.delete_database(req.get('db'))
+    REGISTRY.forget_database(req.get('db'))
     return {'databases': DATA.list_databases()}
 
 
@@ -1351,6 +1341,318 @@ def data_download(req):
     response.call_on_close(discard)
     response.headers['Cache-Control'] = 'no-store'
     return response
+
+
+##KEYS AND LINKS, FOR THE OWNER##
+
+DATA_SCRIPT = re.compile(rb'<script[^>]+src\s*=\s*["\']?/data/client\.js', re.I)
+PAGE_READ_LIMIT = 2 * MEGABYTE
+
+
+def _page_html(page):
+    """The HTML of the homepage or of a file on the node, or None if there is
+    nothing to read."""
+    if page != HOMEPAGE:
+        return PINTHEON.read_file(page, PAGE_READ_LIMIT)
+    kind = str(PINTHEON.homepage_type).lower()
+    if kind in ('2', 'upload'):
+        if not _custom_homepage_exists():
+            return None
+        with open(os.path.join(CUSTOM_HOMEPAGE_PATH, _get_custom_homepage_file()), 'rb') as handle:
+            return handle.read(PAGE_READ_LIMIT)
+    if kind in ('1', 'ipfs-hash') and PINTHEON.homepage_hash not in (None, '', 'none'):
+        return PINTHEON.read_file(PINTHEON.homepage_hash, PAGE_READ_LIMIT)
+    return None
+
+
+def _page_ready(page):
+    """Whether the page already loads the data script: True, False, or None
+    when the page could not be read."""
+    try:
+        html = _page_html(page)
+    except (OSError, requests.exceptions.RequestException) as error:
+        print(f'Could not read page {page}: {error}')
+        html = None
+    return None if html is None else bool(DATA_SCRIPT.search(html))
+
+
+def _links(database_id=None):
+    names = {d['id']: d['name'] for d in DATA.list_databases()}
+    return [dict(link, database_name=names.get(link['database']), ready=_page_ready(link['page']))
+            for link in REGISTRY.links(database_id)]
+
+
+def _link(page, database_id):
+    DATA.describe(database_id)
+    if page != HOMEPAGE and not (isinstance(page, str) and PINTHEON.is_html_file(page)):
+        raise DataError('Choose the homepage or an HTML file on this node.')
+    REGISTRY.link(page, database_id)
+
+
+@data_route('keys')
+def data_keys(req):
+    return {'keys': REGISTRY.keys()}
+
+
+@data_route('create_key')
+def data_create_key(req):
+    record, secret = REGISTRY.create_key(req.get('name'), req.get('permissions'), req.get('expires_hours'))
+    return {'key': record, 'secret': secret, 'keys': REGISTRY.keys()}
+
+
+@data_route('remove_key')
+def data_remove_key(req):
+    REGISTRY.remove_key(req.get('id'))
+    return {'keys': REGISTRY.keys()}
+
+
+@data_route('links')
+def data_links(req):
+    return {'links': _links(req.get('db'))}
+
+
+@data_route('link')
+def data_link(req):
+    _link(req.get('page'), req.get('db'))
+    return {'links': _links(req.get('db'))}
+
+
+@data_route('unlink')
+def data_unlink(req):
+    REGISTRY.unlink(req.get('page'))
+    return {'links': _links(req.get('db'))}
+
+
+##DATA, FOR APPS AND AGENTS WITH A KEY##
+# Local admin port only. A key says which databases it may touch and how far.
+# Sheets are addressed by number or name and columns by name, so a program
+# can work from what a person sees.
+
+def key_route(rule, methods):
+    def decorator(f):
+        @require_local_access
+        def wrapper(**where):
+            if _too_large():
+                return jsonify({'error': 'That is too much to send at once.'}), 413
+            key = _presented_key(allow_form=False)
+            if key is None:
+                return jsonify({'error': 'A valid key is needed.'}), 401
+            body = {}
+            if request.method != 'GET' and request.get_data(cache=True):
+                body = request.get_json(silent=True)
+                if not isinstance(body, dict):
+                    return jsonify({'error': 'The request is not understood.'}), 400
+            try:
+                return jsonify(f(key, body, **where))
+            except DataError as error:
+                return jsonify({'error': str(error)}), error.status
+            except sqlite3.Error as error:
+                print(f'Database error in {request.path}: {error}')
+                return jsonify({'error': 'The database could not be read or changed.'}), 500
+
+        app.add_url_rule('/data/v1' + rule, endpoint='key_' + f.__name__, view_func=wrapper, methods=methods)
+        return f
+    return decorator
+
+
+def _need(key, database_id, level):
+    if allows_database(key, database_id, level):
+        return
+    # A key that cannot even read a database is not told whether it exists.
+    if not allows_database(key, database_id, 'read'):
+        raise DataError('No such database.', 404)
+    raise DataError('This key is not allowed to do that.', 403)
+
+
+def _sheet_for_key(database_id, ref):
+    for sheet in DATA.describe(database_id)['sheets']:
+        if str(sheet['id']) == str(ref) or sheet['name'].lower() == str(ref).lower():
+            return sheet
+    raise DataError('No such sheet.', 404)
+
+
+def _column_for_key(sheet, name):
+    for column in sheet['columns']:
+        if column['name'].lower() == str(name).lower():
+            return column
+    raise DataError(f'There is no column called "{str(name)[:64]}" in "{sheet["name"]}".')
+
+
+def _to_ids(sheet, values):
+    if not isinstance(values, dict):
+        raise DataError('A row is not understood.')
+    return {str(_column_for_key(sheet, name)['id']): value for name, value in values.items()}
+
+
+def _to_names(sheet, row):
+    names = {str(column['id']): column['name'] for column in sheet['columns']}
+    return dict(row, values={names[key]: value for key, value in row['values'].items() if key in names})
+
+
+def _by(key):
+    return 'key:' + key['name']
+
+
+@key_route('/key', ['GET'])
+def v1_key(key, body):
+    return {'name': key['name'], 'permissions': key['permissions'], 'expires': key['expires']}
+
+
+@key_route('/files', ['GET'])
+def v1_files(key, body):
+    if not allows_files(key, 'read'):
+        raise DataError('This key is not allowed to do that.', 403)
+    return {'files': [{'name': f.get('Name'), 'type': f.get('Type'), 'size': f.get('Size'), 'cid': f.get('CID'),
+                       'directory': f.get('Directory') or '/', 'encrypted': str(f.get('Encrypted')).lower() == 'true'}
+                      for f in PINTHEON.get_files()]}
+
+
+@key_route('/databases', ['GET'])
+def v1_databases(key, body):
+    return {'databases': [d for d in DATA.list_databases() if allows_database(key, d['id'], 'read')]}
+
+
+@key_route('/databases', ['POST'])
+def v1_create_database(key, body):
+    if not key['permissions']['create_databases']:
+        raise DataError('This key is not allowed to create databases.', 403)
+    created = DATA.create_database(body.get('name'))
+    REGISTRY.grant(key['id'], created['id'], 'structure')
+    return created
+
+
+@key_route('/databases/<db>', ['GET'])
+def v1_database(key, body, db):
+    _need(key, db, 'read')
+    return DATA.describe(db)
+
+
+@key_route('/databases/<db>/sheets', ['POST'])
+def v1_add_sheet(key, body, db):
+    _need(key, db, 'structure')
+    columns = body.get('columns') or []
+    if not isinstance(columns, list) or not all(isinstance(c, dict) for c in columns):
+        raise DataError('The columns are not understood.')
+    sheet = DATA.add_sheet(db, body.get('name'))
+    for column in columns:
+        DATA.add_column(db, sheet, column.get('name'), column.get('type') or 'text', column.get('options'))
+    return _sheet_for_key(db, sheet)
+
+
+@key_route('/databases/<db>/sheets/<sheet>', ['PATCH'])
+def v1_rename_sheet(key, body, db, sheet):
+    _need(key, db, 'structure')
+    found = _sheet_for_key(db, sheet)
+    DATA.rename_sheet(db, found['id'], body.get('name'))
+    return _sheet_for_key(db, found['id'])
+
+
+@key_route('/databases/<db>/sheets/<sheet>', ['DELETE'])
+def v1_delete_sheet(key, body, db, sheet):
+    _need(key, db, 'structure')
+    DATA.delete_sheet(db, _sheet_for_key(db, sheet)['id'])
+    return DATA.describe(db)
+
+
+@key_route('/databases/<db>/sheets/<sheet>/columns', ['POST'])
+def v1_add_column(key, body, db, sheet):
+    _need(key, db, 'structure')
+    found = _sheet_for_key(db, sheet)
+    DATA.add_column(db, found['id'], body.get('name'), body.get('type') or 'text', body.get('options'))
+    return _sheet_for_key(db, found['id'])
+
+
+@key_route('/databases/<db>/sheets/<sheet>/columns/<column>', ['PATCH'])
+def v1_update_column(key, body, db, sheet, column):
+    _need(key, db, 'structure')
+    found = _sheet_for_key(db, sheet)
+    DATA.update_column(db, found['id'], _column_for_key(found, column)['id'],
+                       name=body.get('name'), kind=body.get('type'), options=body.get('options'))
+    return _sheet_for_key(db, found['id'])
+
+
+@key_route('/databases/<db>/sheets/<sheet>/columns/<column>', ['DELETE'])
+def v1_delete_column(key, body, db, sheet, column):
+    _need(key, db, 'structure')
+    found = _sheet_for_key(db, sheet)
+    DATA.delete_column(db, found['id'], _column_for_key(found, column)['id'])
+    return _sheet_for_key(db, found['id'])
+
+
+@key_route('/databases/<db>/sheets/<sheet>/rows', ['GET'])
+def v1_rows(key, body, db, sheet):
+    _need(key, db, 'read')
+    found = _sheet_for_key(db, sheet)
+    filters = []
+    if request.args.get('filters'):
+        try:
+            filters = json.loads(request.args['filters'])
+        except ValueError:
+            filters = None
+        if not isinstance(filters, list) or not all(isinstance(item, dict) for item in filters):
+            raise DataError('A filter is not understood.')
+        filters = [dict(item, column=_column_for_key(found, item.get('column'))['id']) for item in filters]
+    sort = request.args.get('sort')
+    page = DATA.rows(db, found['id'], limit=request.args.get('limit', 100), offset=request.args.get('offset', 0),
+                     sort=_column_for_key(found, sort)['id'] if sort else None,
+                     descending=request.args.get('descending', '') in ('1', 'true'),
+                     filters=filters, search=request.args.get('search'))
+    return {'rows': [_to_names(found, row) for row in page['rows']], 'total': page['total'], 'offset': page['offset'], 'limit': page['limit']}
+
+
+@key_route('/databases/<db>/sheets/<sheet>/rows', ['POST'])
+def v1_add_rows(key, body, db, sheet):
+    _need(key, db, 'write')
+    found = _sheet_for_key(db, sheet)
+    rows = body.get('rows')
+    if not isinstance(rows, list):
+        raise DataError('There are no rows to add.')
+    added = DATA.add_rows(db, found['id'], [_to_ids(found, values) for values in rows], by=_by(key))
+    return {'rows': [_to_names(found, row) for row in added]}
+
+
+@key_route('/databases/<db>/sheets/<sheet>/rows/<row>', ['PATCH'])
+def v1_update_row(key, body, db, sheet, row):
+    _need(key, db, 'write')
+    found = _sheet_for_key(db, sheet)
+    return _to_names(found, DATA.update_row(db, found['id'], row, _to_ids(found, body.get('values'))))
+
+
+@key_route('/databases/<db>/sheets/<sheet>/rows/<row>', ['DELETE'])
+def v1_delete_row(key, body, db, sheet, row):
+    _need(key, db, 'write')
+    found = _sheet_for_key(db, sheet)
+    if DATA.delete_rows(db, found['id'], [row]) == 0:
+        raise DataError('That row no longer exists.', 404)
+    return {'deleted': 1}
+
+
+@key_route('/links', ['GET'])
+def v1_links(key, body):
+    return {'links': [link for link in _links() if allows_database(key, link['database'], 'read')]}
+
+
+@key_route('/links', ['PUT'])
+def v1_link(key, body):
+    database_id = body.get('database')
+    _need(key, database_id if isinstance(database_id, str) else '', 'structure')
+    # Moving a page away from another database needs the same say over that one.
+    for link in REGISTRY.links():
+        if link['page'] == body.get('page') and not allows_database(key, link['database'], 'structure'):
+            raise DataError('That page is linked to a database this key may not change.', 403)
+    _link(body.get('page'), database_id)
+    return {'links': [link for link in _links() if allows_database(key, link['database'], 'read')]}
+
+
+@key_route('/links', ['DELETE'])
+def v1_unlink(key, body):
+    page = body.get('page') or request.args.get('page')
+    for link in REGISTRY.links():
+        if link['page'] == page:
+            _need(key, link['database'], 'structure')
+            REGISTRY.unlink(page)
+            return {'links': [item for item in _links() if allows_database(key, item['database'], 'read')]}
+    raise DataError('That page is not linked.', 404)
 
 
 @app.route('/update_theme', methods=['POST'])
@@ -1565,12 +1867,9 @@ def homepage_status():
 @app.route('/api_upload_homepage', methods=['POST'])
 @cross_origin()
 @require_local_access
-@require_fields(['access_token'], source='form')
 def api_upload_homepage():
-    """Upload a ZIP file containing the custom homepage using access token authentication"""
-    token = request.form['access_token']
-    if not PINTHEON.authorize_access_token(token):
-        abort(403)
+    """Upload a ZIP file containing the custom homepage, for an app with a key."""
+    _key_for_files('write')
     
     if 'file' not in request.files:
         return jsonify({'error': 'No file uploaded'}), 400
@@ -1659,11 +1958,12 @@ def api_pinned_files():
     """Return all files with active pin requests.
 
     Used by CID Hunter to discover which CIDs to verify.
-    Requires a valid access token via query param or Bearer header.
+    Requires a key that may read files, as a Bearer header (or the token
+    query parameter, which is kept for older clients but ends up in logs).
     """
-    token = request.args.get('token') or request.headers.get('Authorization', '').replace('Bearer ', '')
-    if not token or not PINTHEON.authorize_access_token(token):
-        return jsonify({'error': 'unauthorized'}), 401
+    refusal = _file_key_refusal('read', allow_query=True)
+    if refusal is not None:
+        return refusal
 
     return jsonify(PINTHEON.get_pinned_files_data())
 

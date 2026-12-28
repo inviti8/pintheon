@@ -173,7 +173,6 @@ class PintheonMachine(object):
         self.stellar_book = None
         self.namespaces = None
         self.token_book = None
-        self.access_tokens = None
 
         #-------IPFS--------
         # Use environment variable for IPFS path if available
@@ -1792,7 +1791,6 @@ class PintheonMachine(object):
         self.stellar_book= self.db.table('stellar_book')
         self.token_book= self.db.table('token_book')
         self.namespaces= self.db.table('namespaces')
-        self.access_tokens= self.db.table('access_tokens')
         self.pending_tx = self.db.table('pending_tx')
 
     def _get_node_data(self):
@@ -2401,107 +2399,15 @@ class PintheonMachine(object):
 
         return all_file_info
     
-    def add_access_token(self, name, stellar_25519_pub, timestamped=False, timestamp=5):
-        builder = StellarSharedKeyTokenBuilder(self.stellar_25519_keypair, stellar_25519_pub)
-        if timestamped:
-            builder = StellarSharedKeyTokenBuilder(self.stellar_25519_keypair, stellar_25519_pub, expires_in=timestamp)
-
-        data = { 'name': name, 'pub': stellar_25519_pub, 'timestamped' : timestamped }
-        self._open_db()
-        file = Query()
-
-        record = self.access_tokens.get(file.pub == stellar_25519_pub)
-        if record == None:
-            self.access_tokens.insert(data)
-        else:
-            self.access_tokens.update(data, file.pub == stellar_25519_pub)
-        self.db.close()
-
-        return builder.serialize()
-    
-    def remove_access_token(self, stellar_25519_pub):
-        self._open_db()
-        file = Query()
-        if len(self.access_tokens.search(file.pub == stellar_25519_pub))>0:
-                self.access_tokens.remove(file.pub == stellar_25519_pub)
-
-        all_token_info = self.access_tokens.all()
-        self.db.close()
-
-        return all_token_info
-    
-    def authorize_access_token(self, access_token):
-        """Verify an access token created by this node for a client.
-
-        The token was built with sender=node, receiver=client. The macaroon
-        was signed with a key derived from Box(node_priv, client_pub).
-        To verify, we reconstruct that same signing key using the stored
-        client pub and check the macaroon signature directly."""
-        try:
-            from nacl.public import Box, PublicKey
-            from pymacaroons import Macaroon, Verifier
-            from hvym_stellar import _derive_signing_key, DomainSeparation, _get_current_timestamp
-            import hashlib
-
-            # Parse token and validate checksum
-            if isinstance(access_token, bytes):
-                access_token = access_token.decode('utf-8')
-            token_parts = access_token.rsplit('|', 1)
-            if len(token_parts) != 2:
-                return False
-
-            token_data, provided_checksum = token_parts
-            calculated_checksum = hashlib.sha256(token_data.encode('utf-8')).hexdigest()[:8]
-            if calculated_checksum != provided_checksum:
-                return False
-
-            mac = Macaroon.deserialize(token_data)
-
-            self._open_db()
-            all_tokens = self.access_tokens.all()
-            self.db.close()
-
-            if not all_tokens:
-                return False
-
-            node_priv = self.stellar_25519_keypair.private_key()
-
-            for record in all_tokens:
-                try:
-                    client_pub_b64 = record['pub']
-                    client_pub = PublicKey(base64.urlsafe_b64decode(client_pub_b64.encode('utf-8')))
-                    box = Box(node_priv, client_pub)
-                    raw_shared_secret = box.shared_key()
-                    signing_key = _derive_signing_key(raw_shared_secret, DomainSeparation.TOKEN_SIGNING)
-
-                    v = Verifier()
-                    v.satisfy_general(lambda p: True)
-                    v.verify(mac, signing_key)
-
-                    # Signature verified — check expiration if timestamped
-                    if record.get('timestamped'):
-                        for caveat in mac.caveats:
-                            cid = caveat.caveat_id if hasattr(caveat, 'caveat_id') else str(caveat)
-                            if cid.startswith('exp = '):
-                                exp_time = int(cid.split('= ')[1])
-                                if _get_current_timestamp() > exp_time:
-                                    return False
-
-                    return True
-                except Exception:
-                    continue
-
-            return False
-        except Exception as e:
-            print(f"Access token authorization failed: {e}")
-            return False
-    
-    def all_access_token_info(self):
-        self._open_db()
-        all_token_info = self.access_tokens.all()
-        self.db.close()
-
-        return all_token_info
+    def read_file(self, cid, limit=2 * 1024 * 1024):
+        """The start of a file this node holds, as bytes. None if it cannot be
+        read: the node never goes to the network for it."""
+        if self.FAKE_IPFS:
+            return None
+        response = self._ipfs_post(f'{self.ipfs_endpoint}/cat', params={'arg': cid, 'length': limit, 'offline': 'true'})
+        if response is None or response.status_code != 200:
+            return None
+        return response.content
 
     def ipfs_repo_stats(self):
         url = f'{self.ipfs_endpoint}/repo/stat?size-only=false&human=true'
@@ -2718,7 +2624,7 @@ class PintheonMachine(object):
         if self.stellar_25519_keypair != None:
             key_25519 = self.stellar_25519_keypair.public_key()
 
-        result = {'name': self.node_name, 'descriptor':self.node_descriptor, 'address': address, '25519_pub': key_25519, 'logo': self.logo_url, 'host': host, 'gateway': gateway, 'customization': None, 'token_info': None, 'stats': None, 'repo': None, 'nonce': self.auth_nonce, 'stats':None, 'file_list':None, 'peer_id': None, 'expires': str(self.session_ends), 'authorized': True, 'transaction_data': None, 'access_tokens': [], 'version': os.environ.get('PINTHEON_VERSION') or 'unknown'}
+        result = {'name': self.node_name, 'descriptor':self.node_descriptor, 'address': address, '25519_pub': key_25519, 'logo': self.logo_url, 'host': host, 'gateway': gateway, 'customization': None, 'token_info': None, 'stats': None, 'repo': None, 'nonce': self.auth_nonce, 'stats':None, 'file_list':None, 'peer_id': None, 'expires': str(self.session_ends), 'authorized': True, 'transaction_data': None, 'version': os.environ.get('PINTHEON_VERSION') or 'unknown'}
         # Refresh pin statuses from on-chain state before reading files
         try:
             self.refresh_all_pin_statuses()
@@ -2732,14 +2638,12 @@ class PintheonMachine(object):
             files_list = self.file_book.all()
             customization = self.customization.all()
             token_info = self.token_book.all()
-            access_tokens = self.access_tokens.all()
             self.db.close()
             result['customization'] = customization[0]
             result['token_info'] = token_info
             result['repo'] = repo
             result['file_list'] = files_list
             result['peer_id'] = 'FAKE-PEER-ID'
-            result['access_tokens'] = access_tokens
             result['directory_list'] = []
         else:
             self._open_db()
@@ -2748,7 +2652,6 @@ class PintheonMachine(object):
             customization = self.customization.all()
             token_info = self.token_book.all()
             peer_id_response = self.get_peer_id()
-            access_tokens = self.access_tokens.all()
             self.db.close()
 
 
@@ -2767,7 +2670,6 @@ class PintheonMachine(object):
                 # IPFS daemon unreachable: keep the dashboard usable
                 result['repo'] = {'RepoSize': "0.00", 'StorageMax': "0.00", 'usedPercentage': 0}
 
-            result['access_tokens'] = access_tokens
 
             if customization != None:
                 result['customization'] = customization[0]

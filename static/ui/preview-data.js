@@ -131,7 +131,31 @@ const csvCell = (value) => {
     return /[",\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
 };
 
+const NO_ACCESS = { files: 'none', databases: 'none', only: {}, create_databases: false };
+let keys = [
+    { id: 'k1', name: 'Glasswing', hint: 'pk_Gw3x', permissions: { ...NO_ACCESS, files: 'write' }, created: stamp(), expires: null, last_used: stamp() },
+    { id: 'k2', name: 'Shop agent', hint: 'pk_9fQa', permissions: { ...NO_ACCESS, only: { [databases[0].id]: 'structure' }, create_databases: true }, created: stamp(), expires: null, last_used: null },
+];
+let links = [{ page: 'homepage', database: databases[0].id, created: stamp(), ready: false }];
+const linksFor = (f) => links.filter((l) => !f.db || l.database === f.db).map((l) => ({ ...l, database_name: (databases.find((d) => d.id === l.database) || {}).name }));
+
 const ANSWERS = {
+    keys: () => ({ keys: copy(keys) }),
+    create_key: (f) => {
+        const secret = 'pk_' + Array.from({ length: 43 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'[Math.floor(Math.random() * 56)]).join('');
+        const key = { id: 'k' + fresh(), name: named(f.name, 'key'), hint: secret.slice(0, 7), permissions: f.permissions, created: stamp(),
+            expires: f.expires_hours ? new Date(Date.now() + f.expires_hours * 3600000).toISOString() : null, last_used: null };
+        keys.push(key);
+        return { key: copy(key), secret, keys: copy(keys) };
+    },
+    remove_key: (f) => { keys = keys.filter((k) => k.id !== f.id); return { keys: copy(keys) }; },
+    links: (f) => ({ links: linksFor(f) }),
+    link: (f) => {
+        links = links.filter((l) => l.page !== f.page);
+        links.push({ page: f.page, database: database(f).id, created: stamp(), ready: f.page === 'homepage' ? false : true });
+        return { links: linksFor(f) };
+    },
+    unlink: (f) => { links = links.filter((l) => l.page !== f.page); return { links: linksFor(f) }; },
     databases: () => ({ databases: databases.map(summary) }),
     create: (f) => {
         const made = build(named(f.name, 'database'), [['Sheet 1', [], []]]);
@@ -140,7 +164,7 @@ const ANSWERS = {
     },
     describe: (f) => describe(database(f)),
     rename: (f) => { const d = database(f); d.name = named(f.name, 'database'); return describe(d); },
-    delete: (f) => { databases.splice(databases.indexOf(database(f)), 1); return { databases: databases.map(summary) }; },
+    delete: (f) => { links = links.filter((l) => l.database !== f.db); databases.splice(databases.indexOf(database(f)), 1); return { databases: databases.map(summary) }; },
     add_sheet: (f) => {
         const d = database(f);
         const made = { id: fresh(), name: named(f.name, 'sheet'), columns: [], records: [] };

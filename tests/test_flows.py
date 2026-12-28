@@ -150,22 +150,24 @@ def test_dashboard_can_republish_a_directory(machine, new_browser):
         intruder = Client()
         assert new_browser().post('/api_publish_directory', data=intruder.form(machine, directory='/pub')).status_code == 403
         assert new_browser().post('/api_publish_directory', data={'directory': '/pub'}).status_code == 403
-        assert new_browser().post('/api_publish_directory', data={'directory': '/pub', 'access_token': 'bad'}).status_code == 403
+        assert new_browser().post('/api_publish_directory', data={'directory': '/pub', 'access_token': 'bad'}).status_code == 401
     finally:
         del machine._auto_publish_directory_to_ipns
 
 
-def test_folder_upload_rejects_paths_outside_the_folder(machine, new_browser):
-    machine.authorize_access_token = lambda token: True
+def test_folder_upload_rejects_paths_outside_the_folder(machine, new_browser, app_module, tmp_path, monkeypatch):
+    from nodedata.registry import Registry
+    registry = Registry(str(tmp_path / 'registry.sqlite'))
+    monkeypatch.setattr(app_module, 'REGISTRY', registry)
+    _, secret = registry.create_key('Uploader', {'files': 'write'})
     called = []
     machine.upload_folder_to_ipfs = lambda path: called.append(path)
     try:
         for name in ('../escape.txt', 'ok/../../escape.txt', 'C:/Windows/x.txt'):
-            data = {'access_token': 't', 'files[]': (io.BytesIO(b'x'), name)}
+            data = {'access_token': secret, 'files[]': (io.BytesIO(b'x'), name)}
             response = new_browser().post('/api/upload_folder', data=data, content_type='multipart/form-data')
             assert response.status_code == 400, name
     finally:
-        machine.authorize_access_token = lambda token: False
         del machine.upload_folder_to_ipfs
     assert called == []
 

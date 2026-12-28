@@ -28,7 +28,6 @@ const state = {
         { Name: 'xlm', TokenId: 'XLM', Balance: 42.5 },
         { Name: 'opus', TokenId: 'OPUS', Balance: 3 },
     ],
-    access_tokens: [{ name: 'Glasswing', pub: id('G'), timestamped: false }],
     directory_list: [{ name: 'photos', path: '/photos', ipns_hash: null, cid: id('Qm'), file_count: 1 }],
     file_list: [
         file('welcome.html', 'text/html', 2048),
@@ -71,12 +70,6 @@ const ANSWERS = {
         return { success: true, directories: dash().directory_list };
     },
 
-    '/add_access_token': (f) => {
-        state.access_tokens.push({ name: f.name, pub: f.stellar_25519_pub, timestamped: f.timestamped === 'true' });
-        return { access_token: 'preview-token-' + id('') + id('') };
-    },
-    '/remove_access_token': (f) => { state.access_tokens = state.access_tokens.filter((a) => a.pub !== f.stellar_25519_pub); return dash(); },
-
     '/send_token': (f) => {
         const token = state.token_info.find((t) => t.TokenId === f.token_id);
         if (Number(f.amount) > token.Balance) throw new ApiError('Transaction simulation failed: balance is not sufficient to spend', 400, dash());
@@ -112,7 +105,7 @@ const SLOW = ['/send_token', '/tokenize_file', '/send_file_token', '/publish_fil
 
 export const request = async (url, fields) => {
     await wait(SLOW.includes(url) ? 1500 : 250);
-    if (url.startsWith('/data/')) return dataAnswer(url.slice(6), fields);
+    if (url.startsWith('/data/')) return dataAnswer(url.slice(6), fields, state.file_list);
     const answer = ANSWERS[url];
     if (!answer) throw new ApiError('The preview has no answer for ' + url, 400, null);
     return answer(fields);

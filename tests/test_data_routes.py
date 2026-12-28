@@ -29,8 +29,8 @@ def owner(machine, new_browser, data):
 
 
 def test_every_data_route_needs_the_owners_session(app_module, machine, new_browser, data, owner):
-    routes = [rule.rule for rule in app_module.app.url_map.iter_rules() if rule.rule.startswith('/data/')]
-    assert len(routes) >= 17
+    routes = [rule.rule for rule in app_module.app.url_map.iter_rules() if rule.rule.startswith('/data/') and not rule.rule.startswith('/data/v1')]
+    assert len(routes) >= 23
     database = owner('create', name='Private')['id']
     intruder, stranger = Client(), new_browser()
     for route in routes:

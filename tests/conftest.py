@@ -92,7 +92,6 @@ def _build_machine():
     machine.update_xlm_balance = lambda: None
     machine.update_opus_balance = lambda: None
     machine._load_stellar_keypair = lambda: None
-    machine.authorize_access_token = lambda token: False
     machine.get_customization = lambda: {'themes': ['default', 'dark', 'light'], 'current_theme': 0, 'bg_img': None}
     machine.get_dashboard_data = lambda: {
         'authorized': True,

@@ -2,7 +2,7 @@
 
 import { html, useState, useEffect, useRef, useCallback } from './vendor/preact-htm.js';
 import * as session from './session.js';
-import { Button, Field, Notice, Dialog, Confirm, formatSize, download } from './widgets.js';
+import { Button, Field, Notice, Dialog, Confirm, CopyButton, formatSize, download } from './widgets.js';
 
 const PAGE = 200;
 const TYPES = [
@@ -579,9 +579,69 @@ const Sheet = ({ db, sheet, reloadStructure, onNotice }) => {
         </div>`;
 };
 
+// ---- pages that use a database ----
+
+const SCRIPT_LINE = '<script src="/data/client.js"></script>';
+const HOMEPAGE = 'homepage';
+
+const PagesDialog = ({ db, files, onClose }) => {
+    const [links, setLinks] = useState(null);
+    const [page, setPage] = useState(HOMEPAGE);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState(null);
+    const pages = files.filter((f) => f.Type === 'text/html');
+    const label = (id) => (id === HOMEPAGE ? 'The homepage' : (pages.find((f) => f.CID === id) || { Name: id.slice(0, 12) + '…' }).Name);
+
+    const run = async (action, fields) => {
+        setBusy(true);
+        setError(null);
+        try {
+            setLinks((await call(action, { db, ...fields })).links);
+        } catch (e) {
+            setError(e.message);
+        }
+        setBusy(false);
+    };
+    useEffect(() => { run('links', {}); }, []);
+
+    const state = (link) => (link.ready === true ? 'Ready: the page loads the data script.'
+        : link.ready === false ? 'The page does not load the data script yet. Add the line below to it.'
+            : 'The page could not be checked: it is not set up yet, or could not be read.');
+    const linked = links || [];
+
+    return html`
+        <${Dialog} title="Pages that use this database" onClose=${onClose}>
+            <p class="muted">Link the homepage or an HTML file on this node. A linked page will be able to use this database once you open a sheet to visitors, which is not available yet.</p>
+            ${links === null ? html`<p class="muted">Loading</p>` : linked.length === 0 ? html`<p class="empty">No page is linked.</p>` : html`
+                <ul class="plain-list">
+                    ${linked.map((link) => html`
+                        <li key=${link.page}>
+                            <div><strong>${label(link.page)}</strong><span class="field-hint">${state(link)}</span></div>
+                            <${Button} kind="quiet-danger" disabled=${busy} onClick=${() => run('unlink', { page: link.page })}>Unlink<//>
+                        </li>`)}
+                </ul>`}
+            ${linked.some((link) => link.ready === false) ? html`
+                <div class="inline">
+                    <input type="text" class="code" readonly aria-label="Line to add to the page" value=${SCRIPT_LINE} />
+                    <${CopyButton} text=${SCRIPT_LINE} label="Copy line" />
+                </div>` : null}
+            <h2>Link a page</h2>
+            <div class="inline">
+                <select aria-label="Page" value=${page} onChange=${(e) => setPage(e.target.value)}>
+                    <option value=${HOMEPAGE}>The homepage</option>
+                    ${pages.map((f) => html`<option value=${f.CID}>${f.Name}</option>`)}
+                </select>
+                <${Button} busy=${busy} onClick=${() => run('link', { page })}>Link<//>
+            </div>
+            <p class="field-hint">A page uses one database. Linking a page that is linked elsewhere moves it here.</p>
+            <${Notice}>${error}<//>
+            <div class="dialog-actions"><${Button} kind="quiet" onClick=${onClose}>Close<//></div>
+        <//>`;
+};
+
 // ---- one database ----
 
-const Database = ({ id, onLeave }) => {
+const Database = ({ id, files, onLeave }) => {
     const [database, setDatabase] = useState(null);
     const [sheetId, setSheetId] = useState(null);
     const [error, setError] = useState(null);
@@ -627,6 +687,7 @@ const Database = ({ id, onLeave }) => {
                         <button type="button" onClick=${pick('rename-sheet')}>Rename this sheet</button>
                         <button type="button" onClick=${pick('delete-sheet')} disabled=${database.sheets.length < 2}>Delete this sheet</button>
                         <hr />
+                        <button type="button" onClick=${pick('pages')}>Pages that use this database</button>
                         <button type="button" onClick=${pick('rename')}>Rename the database</button>
                         <button type="button" onClick=${save}>Download the database file</button>
                         <button type="button" class="danger" onClick=${pick('delete')}>Delete the database</button>
@@ -652,6 +713,7 @@ const Database = ({ id, onLeave }) => {
             ${dialog && dialog.type === 'rename' ? html`
                 <${NameDialog} title="Rename the database" label="Database name" initial=${database.name} action="Rename" onClose=${() => setDialog(null)}
                     onSave=${async (name) => setDatabase(await call('rename', { db: id, name }))} />` : null}
+            ${dialog && dialog.type === 'pages' ? html`<${PagesDialog} db=${id} files=${files} onClose=${() => setDialog(null)} />` : null}
             ${dialog && dialog.type === 'delete-sheet' ? html`
                 <${Confirm} title=${'Delete the sheet "' + sheet.name + '"?'} action="Delete sheet"
                     message="Every row in this sheet is deleted with it."
@@ -714,6 +776,6 @@ const Databases = () => {
         </section>`;
 };
 
-export const Data = ({ path }) => (path
-    ? html`<${Database} key=${path} id=${path} onLeave=${() => { window.location.hash = '#data'; }} />`
+export const Data = ({ path, dash }) => (path
+    ? html`<${Database} key=${path} id=${path} files=${dash.file_list || []} onLeave=${() => { window.location.hash = '#data'; }} />`
     : html`<${Databases} />`);

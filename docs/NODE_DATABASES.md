@@ -1,6 +1,6 @@
 # Node databases: design
 
-Status: stage 1 is built (see "What exists today"). Stages 2 and 3 are design only. Decisions taken so far are listed at the end.
+Status: stages 1 and 2 are built (see "What exists today"). Stage 3 is design only. Decisions taken so far are listed at the end.
 
 ## What this is for
 
@@ -31,9 +31,16 @@ Stage 1, for the owner only, in the Data section of the admin page:
 - A copy of each database is kept from before the first change of each day, for the last seven days it changed.
 - Preview mode (`--preview`) has sample databases.
 
-Not built yet from the sections below: the "link to another row" and "file" column types, selecting a range of cells, restoring a snapshot from the interface (the copies are on disk under `databases/snapshots`), limits the owner can adjust, and everything in stages 2 and 3.
+Stage 2, for apps and agents on the same computer:
 
-The owner's interface talks to the node with the same session-signed JSON POSTs as the rest of the admin page, one per action (`POST /data/rows`, `/data/apply` and so on). The table under "The API" describes what keys and pages will use in stages 2 and 3.
+- **Keys.** The owner creates a key in the Apps section, sees it once, and gives it to an app or agent. The node keeps only a hash. A key carries its own limits: files (none, read, write), databases (none, read, change rows, change structure) for all databases or per database, and whether it may create databases. Keys can expire, and work whether or not the owner is logged in.
+- **Keys replaced app access tokens.** The old tokens and their routes are gone. The app routes for files take the new key, as an `Authorization: Bearer` header or in the `access_token` form field.
+- **The key API**, `/data/v1/` on the local admin port: describe, create and change databases, sheets, columns and rows, list files, and manage page links, each checked against the key. Sheets and columns are addressed by name. Rows a key adds are marked with the key's name. A key cannot delete a database or manage keys.
+- **Page links.** A database can be linked to the homepage or to an HTML file on the node, from the database's menu or through the key API. The node reports whether the page already contains the script line. A linked page cannot use the data yet; that is stage 3.
+
+Not built yet from the sections below: a view of what each key did (rows record who added them, but the grid does not show it), the "link to another row" and "file" column types, selecting a range of cells, restoring a snapshot from the interface (the copies are on disk under `databases/snapshots`), limits the owner can adjust, and everything in stage 3.
+
+The owner's interface talks to the node with the same session-signed JSON POSTs as the rest of the admin page, one per action (`POST /data/rows`, `/data/apply` and so on). The table under "The API" was the plan; what keys actually use is the `/data/v1/` API described above, and pages will get their own in stage 3.
 
 ## What it is not
 
