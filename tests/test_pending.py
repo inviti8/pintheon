@@ -178,3 +178,19 @@ def test_establish_adopts_a_node_token_that_landed_after_a_timeout(machine, ledg
 
     assert machine.node_contract == CONTRACT
     assert len(deploys) == 1
+
+
+def test_pin_request_in_the_first_slot_can_be_cancelled(machine, ledger):
+    # Slot ids start at 0; a falsy id must not read as "no request".
+    machine.soroban_server = None
+    machine._open_db = lambda: None
+    machine.db = SimpleNamespace(close=lambda: None)
+    machine.file_book = SimpleNamespace(get=lambda cond: {'CID': 'cid1', 'PinSlotId': 0})
+    cancelled = []
+    machine.pin_service = SimpleNamespace(cancel_pin=lambda **kw: cancelled.append(kw['slot_id']) or FakeTx(None))
+    try:
+        result = machine.cancel_pin_request('cid1')
+    finally:
+        del machine._open_db
+    assert cancelled == [0]
+    assert result.get('error') != 'No active pin request found for this file.'

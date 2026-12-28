@@ -85,7 +85,7 @@ const Dashboard = ({ initial, onEnded }) => {
             </header>
             <${Notice} kind="warning">${warning}<//>
             <main class="content">
-                <${View} dash=${dash} refresh=${refresh} />
+                <${View} dash=${dash} refresh=${refresh} update=${setDash} />
             </main>
         </div>`;
 };

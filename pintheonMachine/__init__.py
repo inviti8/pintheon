@@ -1130,7 +1130,8 @@ class PintheonMachine(object):
         file_data = self.file_book.get(file.CID == cid)
         self.db.close()
 
-        if not file_data or not file_data.get('PinSlotId'):
+        # Slot ids start at 0, so only a missing id means "no request".
+        if not file_data or file_data.get('PinSlotId') is None:
             transaction['error'] = 'No active pin request found for this file.'
             return transaction
 
@@ -1158,7 +1159,7 @@ class PintheonMachine(object):
         file_data = self.file_book.get(file.CID == cid)
         self.db.close()
 
-        if not file_data or not file_data.get('PinSlotId'):
+        if not file_data or file_data.get('PinSlotId') is None:
             return file_data
 
         slot_id = file_data['PinSlotId']

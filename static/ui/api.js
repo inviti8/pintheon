@@ -41,6 +41,8 @@ const send = async (url, options) => {
     return read(response);
 };
 
+export const getJson = (url) => send(url, { method: 'GET' });
+
 export const postJson = (url, body) =>
     send(url, { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
