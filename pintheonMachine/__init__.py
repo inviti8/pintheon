@@ -2616,7 +2616,7 @@ class PintheonMachine(object):
         if self.stellar_25519_keypair != None:
             key_25519 = self.stellar_25519_keypair.public_key()
 
-        result = {'name': self.node_name, 'descriptor':self.node_descriptor, 'address': address, '25519_pub': key_25519, 'logo': self.logo_url, 'host': host, 'gateway': gateway, 'customization': None, 'token_info': None, 'stats': None, 'repo': None, 'nonce': self.auth_nonce, 'stats':None, 'file_list':None, 'peer_id': None, 'expires': str(self.session_ends), 'authorized': True, 'transaction_data': None, 'access_tokens': []}
+        result = {'name': self.node_name, 'descriptor':self.node_descriptor, 'address': address, '25519_pub': key_25519, 'logo': self.logo_url, 'host': host, 'gateway': gateway, 'customization': None, 'token_info': None, 'stats': None, 'repo': None, 'nonce': self.auth_nonce, 'stats':None, 'file_list':None, 'peer_id': None, 'expires': str(self.session_ends), 'authorized': True, 'transaction_data': None, 'access_tokens': [], 'version': os.environ.get('PINTHEON_VERSION') or 'unknown'}
         # Refresh pin statuses from on-chain state before reading files
         try:
             self.refresh_all_pin_statuses()

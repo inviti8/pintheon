@@ -35,6 +35,9 @@ except ImportError:
 DEBUG = os.getenv('PINTHEON_DEBUG', 'false').lower() == 'true'
 FAKE_IPFS = os.getenv('PINTHEON_FAKE_IPFS', 'false').lower() == 'true'
 NETWORK = os.getenv('PINTHEON_NETWORK', 'testnet')
+# Stamped into the container image at build time; absent in older images and
+# when running from source.
+VERSION = os.getenv('PINTHEON_VERSION') or 'unknown'
 
 IN_CONTAINER = os.path.exists('/.dockerenv') or bool(os.environ.get('APPTAINER_CONTAINER'))
 
