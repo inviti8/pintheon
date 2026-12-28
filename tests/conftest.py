@@ -24,6 +24,8 @@ RealMachine = pintheonMachine.PintheonMachine
 
 def _reset(machine):
     """Put the machine in the state of an established node nobody is logged in to."""
+    if hasattr(machine, '_pending'):
+        del machine._pending[:]
     machine.DEBUG = False
     machine.state = 'idle'
     machine.session_active = False
@@ -68,6 +70,13 @@ def _build_machine():
         identifier='PINTHEON_GENERATOR',
         key=machine.generate_shared_node_secret(),
     ).serialize()
+
+    # pending-transaction store, kept in memory
+    machine._pending = []
+    machine._pending_insert = machine._pending.append
+    machine._pending_records = lambda: list(machine._pending)
+    machine._pending_forget = lambda tx_hash: machine._pending.__setitem__(
+        slice(None), [r for r in machine._pending if r['hash'] != tx_hash])
 
     # network / database backed calls
     machine.soroban_online = lambda: 'stubbed'

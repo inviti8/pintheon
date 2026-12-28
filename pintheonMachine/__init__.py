@@ -89,6 +89,9 @@ IPFS_GC_TIMEOUT = 600
 # How long to wait for a submitted Soroban transaction to be confirmed
 TX_POLL_ATTEMPTS = 20
 TX_POLL_INTERVAL = 3
+# A submitted transaction is only valid for a few minutes; one the network
+# still does not know after this long will never land.
+PENDING_TX_MAX_AGE = 900
 
 
 class NodeSetupError(Exception):
@@ -377,6 +380,12 @@ class PintheonMachine(object):
                     raise NodeSetupError(f"Could not join the collective: {joined['error']}")
             self._update_token_book_balance(self.XLM_ID, self.stellar_xlm_balance())
             if not isinstance(self.node_contract, str) or not self.node_contract:
+                # An earlier attempt may have timed out and landed since.
+                self.reconcile_pending_transactions()
+            if not isinstance(self.node_contract, str) or not self.node_contract:
+                waiting = self.pending_transaction('node_token_deploy')
+                if waiting:
+                    raise NodeSetupError(self._pending_notice(waiting, 'The node token deployment'))
                 deployed = self.deploy_node_token(name, descriptor)
                 if not deployed['success']:
                     raise NodeSetupError(f"Could not deploy the node token: {deployed['error']}")
@@ -742,6 +751,101 @@ class PintheonMachine(object):
     def _call_failure(self, outcome):
         return {'success': False, 'error': outcome['error'], 'pending': outcome['status'] == 'pending', 'hash': outcome['hash']}
 
+    # -------- PENDING TRANSACTIONS --------
+    # A transaction that was accepted but not confirmed while we waited may
+    # still land. What it was for is written down so the node's records can be
+    # completed (or the attempt forgotten) once the network has decided.
+
+    def _pending_insert(self, record):
+        self._open_db()
+        self.pending_tx.insert(record)
+        self.db.close()
+
+    def _pending_records(self):
+        self._open_db()
+        records = self.pending_tx.all()
+        self.db.close()
+        return records
+
+    def _pending_forget(self, tx_hash):
+        self._open_db()
+        self.pending_tx.remove(Query().hash == tx_hash)
+        self.db.close()
+
+    def _remember_pending(self, kind, tx_hash, **context):
+        if not tx_hash:
+            return
+        try:
+            self._pending_insert({'hash': tx_hash, 'kind': kind, 'context': context, 'submitted': time.time()})
+        except Exception as e:
+            print(f'Could not record pending transaction {tx_hash}: {e}')
+
+    def pending_transaction(self, kind, **context):
+        """The unresolved transaction of this kind (and context), if any."""
+        for record in self._pending_records():
+            if record['kind'] == kind and all(record['context'].get(k) == v for k, v in context.items()):
+                return record
+        return None
+
+    def _pending_notice(self, record, what):
+        return (f"{what} was already submitted in transaction {record['hash']} and is still "
+                "being confirmed. Wait a minute and try again.")
+
+    def _transaction_return_value(self, response):
+        meta = stellar_xdr.TransactionMeta.from_xdr(response.result_meta_xdr)
+        body = meta.v4 or meta.v3
+        return body.soroban_meta.return_value
+
+    def _apply_confirmed(self, record, response):
+        kind, context = record['kind'], record['context']
+        if kind == 'pin_create':
+            slot_id = scval.to_native(self._transaction_return_value(response))
+            self._record_pin(context['cid'], slot_id, context['pin_qty'], context['offer_price'])
+        elif kind == 'pin_cancel':
+            self._clear_pin(context['cid'])
+        elif kind == 'file_token_deploy':
+            address = scval.from_address(self._transaction_return_value(response)).address
+            self.update_file_contract_id(context['cid'], address, mint_pending=True)
+            self.add_file_token_to_toml(context['name'], context['cid'])
+        elif kind == 'file_token_mint':
+            self.file_mint_landed(context['cid'], context['token_id'])
+        elif kind == 'node_token_deploy':
+            self.node_contract = scval.from_address(self._transaction_return_value(response)).address
+
+    def reconcile_pending_transactions(self):
+        """Ask the network about every transaction we lost track of and finish
+        (or drop) its bookkeeping. Returns the records still unresolved."""
+        try:
+            records = self._pending_records()
+        except Exception as e:
+            print(f'Could not read pending transactions: {e}')
+            return []
+
+        unresolved = []
+        for record in records:
+            try:
+                response = self.soroban_server.get_transaction(record['hash'])
+            except Exception as e:
+                print(f"Could not check transaction {record['hash']}: {e}")
+                unresolved.append(record)
+                continue
+
+            resolved = False
+            if response.status == soroban_rpc.GetTransactionStatus.SUCCESS:
+                try:
+                    self._apply_confirmed(record, response)
+                    resolved = True
+                except Exception as e:
+                    print(f"Could not apply confirmed transaction {record['hash']}: {e}")
+            elif response.status != soroban_rpc.GetTransactionStatus.NOT_FOUND:
+                resolved = True
+
+            if resolved or time.time() - record['submitted'] > PENDING_TX_MAX_AGE:
+                self._pending_forget(record['hash'])
+            else:
+                unresolved.append(record)
+        return unresolved
+
     def join_collective(self):
         outcome, tx = self._contract_tx(
             self.hvym_collective.join,
@@ -770,6 +874,8 @@ class PintheonMachine(object):
             source=self.stellar_keypair.public_key,
             signer=self.stellar_keypair
         )
+        if outcome['status'] == 'pending':
+            self._remember_pending('node_token_deploy', outcome['hash'])
         if outcome['status'] != 'success':
             return self._call_failure(outcome)
 
@@ -797,6 +903,8 @@ class PintheonMachine(object):
             source=self.stellar_keypair.public_key,
             signer=self.stellar_keypair
         )
+        if outcome['status'] == 'pending':
+            self._remember_pending('file_token_deploy', outcome['hash'], cid=ipfs_hash, name=name)
         if outcome['status'] != 'success':
             return self._call_failure(outcome)
 
@@ -854,6 +962,17 @@ class PintheonMachine(object):
     def create_pin_request(self, cid, filename, offer_price, pin_qty):
         transaction = {'hash': None, 'successful': False, 'transaction_url': None, 'logo': self.stellar_logo}
 
+        # A request that timed out earlier may have landed: paying twice for
+        # the same pin is worse than asking the owner to wait.
+        self.reconcile_pending_transactions()
+        waiting = self.pending_transaction('pin_create', cid=cid)
+        if waiting:
+            transaction['error'] = self._pending_notice(waiting, 'A pin request for this file')
+            return transaction
+        if self._file_is_pinned(cid):
+            transaction['error'] = 'This file already has an active pin request.'
+            return transaction
+
         # Pre-check XLM balance
         try:
             info = self.get_pin_service_info()
@@ -882,6 +1001,8 @@ class PintheonMachine(object):
             signer=self.stellar_keypair
         )
         transaction = self._transaction_record(outcome, self.stellar_logo)
+        if transaction['pending']:
+            self._remember_pending('pin_create', outcome['hash'], cid=cid, pin_qty=pin_qty, offer_price=offer_price)
         if not transaction['successful']:
             return transaction
 
@@ -890,6 +1011,17 @@ class PintheonMachine(object):
         except Exception:
             slot_id = None
 
+        self._record_pin(cid, slot_id, pin_qty, offer_price)
+        transaction['slot_id'] = slot_id
+        return transaction
+
+    def _file_is_pinned(self, cid):
+        self._open_db()
+        record = self.file_book.get(Query().CID == cid)
+        self.db.close()
+        return bool(record and record.get('Pinned') and record.get('PinSlotId') is not None)
+
+    def _record_pin(self, cid, slot_id, pin_qty, offer_price):
         self._open_db()
         file = Query()
         self.file_book.update({
@@ -898,8 +1030,16 @@ class PintheonMachine(object):
             'PinOfferPrice': offer_price
         }, file.CID == cid)
         self.db.close()
-        transaction['slot_id'] = slot_id
-        return transaction
+
+    def _clear_pin(self, cid):
+        self._open_db()
+        file = Query()
+        self.file_book.update({
+            'Pinned': False, 'PinSlotId': None,
+            'PinQty': 0, 'PinsRemaining': 0,
+            'PinOfferPrice': 0
+        }, file.CID == cid)
+        self.db.close()
 
     def cancel_pin_request(self, cid):
         transaction = {'hash': None, 'successful': False, 'transaction_url': None, 'logo': self.stellar_logo}
@@ -924,17 +1064,12 @@ class PintheonMachine(object):
             signer=self.stellar_keypair
         )
         transaction = self._transaction_record(outcome, self.stellar_logo)
+        if transaction['pending']:
+            self._remember_pending('pin_cancel', outcome['hash'], cid=cid)
         if not transaction['successful']:
             return transaction
 
-        self._open_db()
-        file = Query()
-        self.file_book.update({
-            'Pinned': False, 'PinSlotId': None,
-            'PinQty': 0, 'PinsRemaining': 0,
-            'PinOfferPrice': 0
-        }, file.CID == cid)
-        self.db.close()
+        self._clear_pin(cid)
         return transaction
 
     def refresh_pin_status(self, cid):
@@ -1008,6 +1143,8 @@ class PintheonMachine(object):
     def ipfs_token_mint(self, cid, token_id, recieving_address, amount):
         token = self._bind_ipfs_token(token_id)
         transaction = self._token_mint(token, recieving_address, amount, self.stellar_logo, True)
+        if transaction['pending']:
+            self._remember_pending('file_token_mint', transaction['hash'], cid=cid, token_id=token_id)
         return self._file_token_result(cid, token, transaction)
 
     def file_mint_landed(self, cid, token_id):
@@ -1554,6 +1691,7 @@ class PintheonMachine(object):
         self.token_book= self.db.table('token_book')
         self.namespaces= self.db.table('namespaces')
         self.access_tokens= self.db.table('access_tokens')
+        self.pending_tx = self.db.table('pending_tx')
 
     def _get_node_data(self):
         result = None
@@ -2458,6 +2596,9 @@ class PintheonMachine(object):
         return {'directory_hash': cid, 'files': [e for e in entries if e.get('Name', '') != '']}
 
     def get_dashboard_data(self):
+        # Settle anything that timed out earlier before reporting the node's state
+        self.reconcile_pending_transactions()
+
         # Ensure hosts are just hostnames, not full URLs
         def _strip_protocol(h):
             if h and '://' in h:

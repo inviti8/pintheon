@@ -987,6 +987,13 @@ def tokenize_file():
     if allocation <= 0:
         return jsonify({'error': 'Allocation must be greater than zero', 'success': False}), 400
 
+    # A deployment or mint that timed out earlier may have landed since.
+    PINTHEON.reconcile_pending_transactions()
+    for kind, what in (('file_token_deploy', 'The token contract deployment'), ('file_token_mint', 'The token mint')):
+        waiting = PINTHEON.pending_transaction(kind, cid=cid)
+        if waiting:
+            return jsonify({'error': PINTHEON._pending_notice(waiting, what), 'success': False, 'pending': True}), 400
+
     file_data = PINTHEON.file_data_from_cid(cid)
     if file_data is None:
         return jsonify({'error': 'File not found', 'success': False}), 400
