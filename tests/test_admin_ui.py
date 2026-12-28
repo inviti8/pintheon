@@ -88,3 +88,22 @@ def test_debug_mode_does_not_switch_off_session_checks(machine, new_browser):
         assert browser.post('/dashboard_data', data=forged).status_code in (401, 403)
     finally:
         machine.DEBUG = False
+
+
+def test_theme_is_chosen_from_the_known_list_and_applied_to_the_page(machine, new_browser):
+    browser, owner = new_browser(), Client()
+    login(browser, machine, owner)
+    machine.themes, machine.theme = ['default', 'dark', 'light'], 0
+    saved = []
+    machine.update_customization = lambda: saved.append(machine.theme)
+    try:
+        for bad in (7, -1, 'dark', True, None):
+            assert browser.post('/update_theme', json=dict(owner.form(machine), theme=bad)).status_code == 400
+        assert saved == [] and machine.theme == 0
+
+        assert browser.post('/update_theme', json=dict(owner.form(machine), theme=2)).status_code == 200
+        assert saved == [2]
+        assert '<html lang="en" data-theme="light">' in browser.get('/admin').get_data(as_text=True)
+    finally:
+        del machine.update_customization
+        machine.theme = 0

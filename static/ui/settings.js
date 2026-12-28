@@ -149,6 +149,34 @@ const Homepage = ({ dash, update }) => {
         </div>`;
 };
 
+const THEME_LABELS = { 'default': 'Heavymeta', 'dark': 'Dark', 'light': 'Light' };
+
+export const applyTheme = (dash) => {
+    const custom = (dash && dash.customization) || {};
+    const name = (custom.themes || [])[custom.current_theme];
+    if (name) document.documentElement.dataset.theme = name;
+};
+
+const Appearance = ({ dash, update }) => {
+    const custom = dash.customization || {};
+    const themes = custom.themes || ['default', 'dark', 'light'];
+    const [state, run] = useAction();
+    const choose = (event) => {
+        const index = Number(event.target.value);
+        run(async () => update(await session.callJson('/update_theme', { theme: index })));
+    };
+    return html`
+        <div class="panel">
+            <h2>Appearance</h2>
+            <${Field} label="Theme">
+                <select value=${Number(custom.current_theme) || 0} onChange=${choose} disabled=${state.busy}>
+                    ${themes.map((name, index) => html`<option value=${index}>${THEME_LABELS[name] || name}</option>`)}
+                </select>
+            <//>
+            <${Notice}>${state.error}<//>
+        </div>`;
+};
+
 const Toml = () => {
     const [file, setFile] = useState(null);
     const [state, run] = useAction();
@@ -182,6 +210,7 @@ export const Settings = ({ dash, update }) => html`
         </dl>
         <${Address} dash=${dash} update=${update} />
         <${Logo} dash=${dash} update=${update} />
+        <${Appearance} dash=${dash} update=${update} />
         <${Homepage} dash=${dash} update=${update} />
         <${Toml} />
     </section>`;

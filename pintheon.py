@@ -506,9 +506,16 @@ ADMIN_CSP = "; ".join([
     "frame-ancestors 'none'",
 ])
 
+def _theme_name():
+    try:
+        return PINTHEON.themes[int(PINTHEON.theme)]
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return 'default'
+
 def _admin_page(page, session_data, preview=False):
     boot = {
         'page': page,
+        'theme': _theme_name(),
         'preview': preview,
         'logo': url_for('static', filename='pintheon_logo.png'),
         'wallet_qr': url_for('static', filename='stellar_wallet_qr.png'),
@@ -638,7 +645,7 @@ def update_stellar_toml():
 @app.route('/top_up_stellar')
 def top_up_stellar():
    PINTHEON.stellar_wallet_qr = url_for('static', filename='stellar_wallet_qr.png')
-   response = make_response(render_template('top_up.html', qr=PINTHEON.stellar_wallet_qr))
+   response = make_response(render_template('top_up.html', qr=PINTHEON.stellar_wallet_qr, theme=_theme_name()))
    response.headers['Content-Security-Policy'] = ADMIN_CSP
    return response
 
@@ -1189,7 +1196,10 @@ def update_file_ipns_hashes():
 @require_token_verification('client_pub', 'token', source='json')
 def update_theme():
     req = request.get_json()
-    PINTHEON.theme = req['theme']
+    theme = req['theme']
+    if isinstance(theme, bool) or not isinstance(theme, int) or not 0 <= theme < len(PINTHEON.themes):
+        return jsonify({'error': 'Unknown theme'}), 400
+    PINTHEON.theme = theme
     PINTHEON.update_customization()
     data = PINTHEON.get_dashboard_data()
     if data is None:

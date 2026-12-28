@@ -22,7 +22,7 @@ const state = {
     peer_id: '12D3KooWSamplePeerIdSamplePeerIdSamplePeerIdSample',
     version: 'preview',
     repo: { RepoSize: '412.50', StorageMax: '9000.00', usedPercentage: 4.6 },
-    customization: { homepage_type: 0, homepage_types: ['none', 'ipfs-hash', 'upload'], homepage_hash: 'none' },
+    customization: { current_theme: ['default', 'dark', 'light'].indexOf(document.documentElement.dataset.theme), themes: ['default', 'dark', 'light'], homepage_type: 0, homepage_types: ['none', 'ipfs-hash', 'upload'], homepage_hash: 'none' },
     token_info: [
         { Name: 'xlm', TokenId: 'XLM', Balance: 42.5 },
         { Name: 'opus', TokenId: 'OPUS', Balance: 3 },
@@ -94,6 +94,7 @@ const ANSWERS = {
 
     '/update_gateway': (f) => { state.host = f.gateway; state.gateway = f.gateway; return confirmed(); },
     '/update_logo': (f) => { state.logo = URL.createObjectURL(f.file); return dash(); },
+    '/update_theme': (f) => { state.customization.current_theme = f.theme; return dash(); },
     '/update_homepage_type': (f) => { state.customization.homepage_type = f.homepage_type; return dash({ success: true }); },
     '/hash_is_html': (f) => {
         if (find(f.hash).Type !== 'text/html') throw new ApiError('File not found, or not valid.', 400, null);

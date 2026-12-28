@@ -4,7 +4,7 @@ import { Setup, Interrupted } from './setup.js';
 import { Login } from './login.js';
 import { Files } from './files.js';
 import { Apps } from './apps.js';
-import { Settings } from './settings.js';
+import { Settings, applyTheme } from './settings.js';
 import { Advanced } from './advanced.js';
 import { Button, Notice } from './widgets.js';
 
@@ -26,6 +26,8 @@ const Dashboard = ({ initial, onEnded }) => {
         session.forget();
         onEnded(message);
     }, [onEnded]);
+
+    useEffect(() => applyTheme(dash), [dash]);
 
     const refresh = useCallback(async () => {
         setDash(await session.call('/dashboard_data'));
