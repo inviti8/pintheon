@@ -55,7 +55,7 @@ def test_a_removed_key_stops_working(registry):
 
 
 def test_permissions_default_to_nothing_and_reject_nonsense():
-    assert clean_permissions(None) == {'files': 'none', 'databases': 'none', 'only': {}, 'create_databases': False}
+    assert clean_permissions(None) == {'files': 'none', 'databases': 'none', 'only': {}, 'create_databases': False, 'homepage': False}
     assert clean_permissions({'create_databases': 'yes'})['create_databases'] is False
     for bad in ({'files': 'all'}, {'databases': 'admin'}, {'only': {'../x': 'read'}}, {'only': {DB: 'owner'}}, {'only': [DB]}):
         with pytest.raises(DataError):

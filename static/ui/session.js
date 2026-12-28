@@ -1,10 +1,26 @@
 // The browser's side of an admin session: an ephemeral key pair, the tokens
-// derived from it, and what is kept in localStorage to survive a reload.
+// derived from it, and what is kept in the browser to survive a reload.
 
 import * as crypto from './crypto.js';
 import { getJson, postJson, postForm, postBlob } from './api.js';
 
-const STORE = 'pintheon.session.v2';
+const OLD_STORE = 'pintheon.session.v2';
+const STORE = 'pintheon-session';
+
+// The session keys are kept as key objects in IndexedDB, which can hold a
+// private key without ever giving its bytes to a script.
+const kept = (mode, run) => new Promise((resolve, reject) => {
+    const open = indexedDB.open(STORE, 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('session');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+        const db = open.result;
+        const tx = db.transaction('session', mode);
+        const request = run(tx.objectStore('session'));
+        tx.oncomplete = () => { db.close(); resolve(request.result); };
+        tx.onerror = tx.onabort = () => { db.close(); reject(tx.error); };
+    };
+});
 
 export const boot = JSON.parse(document.getElementById('boot').textContent);
 
@@ -24,7 +40,7 @@ export const start = async () => {
         return;
     }
     state.serverKey = await crypto.importServerKey(boot.session.pub);
-    state.keys = await crypto.generateKeys();
+    state.keys = await crypto.generateSessionKeys();
     state.publicKey = await crypto.exportPublic(state.keys.publicKey);
 };
 
@@ -45,16 +61,14 @@ export const callBlob = async (url, fields = {}) =>
 
 export const get = (url) => (sample ? sample.request(url, {}) : getJson(url));
 
-const remember = async (dash) => {
-    localStorage.setItem(STORE, JSON.stringify({
-        privateKey: await crypto.exportJwk(state.keys.privateKey),
-        publicKey: await crypto.exportJwk(state.keys.publicKey),
-        nonce: dash.nonce,
-        expires: dash.expires,
-    }));
-};
+// Without a place to keep it the session still works; it just ends on reload.
+const remember = (dash) =>
+    kept('readwrite', (store) => store.put({ keys: state.keys, nonce: dash.nonce, expires: dash.expires }, 'current')).catch(() => {});
 
-export const forget = () => localStorage.removeItem(STORE);
+export const forget = () => {
+    localStorage.removeItem(OLD_STORE);
+    return kept('readwrite', (store) => store.delete('current')).catch(() => {});
+};
 
 // Log in with an opened keystore. Returns the dashboard data.
 export const login = async (keystore) => {
@@ -75,15 +89,11 @@ export const login = async (keystore) => {
 // Returns the dashboard data, or null if there is nothing usable stored.
 export const restore = async () => {
     if (sample) return boot.page === 'dashboard' ? sample.request('/dashboard_data', {}) : null;
-    let stored = null;
-    try {
-        stored = JSON.parse(localStorage.getItem(STORE));
-    } catch (e) {
-        stored = null;
-    }
+    localStorage.removeItem(OLD_STORE);
+    const stored = await kept('readonly', (store) => store.get('current')).catch(() => null);
     if (!stored) return null;
     try {
-        state.keys = await crypto.importKeyPair(stored.privateKey, stored.publicKey);
+        state.keys = stored.keys;
         state.publicKey = await crypto.exportPublic(state.keys.publicKey);
         state.expires = stored.expires;
         const dash = await postJson('/authorized', {
@@ -94,10 +104,10 @@ export const restore = async () => {
         await remember(dash);
         return dash;
     } catch (e) {
-        forget();
+        await forget();
         // The stored keys are dead; go back to a fresh pair for the login form.
         state.expires = boot.session.time;
-        state.keys = await crypto.generateKeys();
+        state.keys = await crypto.generateSessionKeys();
         state.publicKey = await crypto.exportPublic(state.keys.publicKey);
         return null;
     }
@@ -108,6 +118,6 @@ export const logout = async () => {
     try {
         await callJson('/deauthorize');
     } finally {
-        forget();
+        await forget();
     }
 };

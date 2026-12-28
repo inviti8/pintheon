@@ -18,6 +18,10 @@ export const fromB64 = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt
 
 export const generateKeys = () => subtle.generateKey(ECDH, true, ['deriveKey', 'deriveBits']);
 
+// A session key never leaves the browser's key store: it can be used, and
+// kept across a reload, but no script can read it out.
+export const generateSessionKeys = () => subtle.generateKey(ECDH, false, ['deriveKey', 'deriveBits']);
+
 export const exportPublic = async (key) => toB64(await subtle.exportKey('spki', key));
 
 export const exportJwk = (key) => subtle.exportKey('jwk', key);

@@ -39,8 +39,8 @@ pip install -r /home/pintheon/requirements.txt
 echo "Deactivate the environment"
 deactivate
 usermod -a -G root www-data
-chmod +x pintheon/setup_pintheon.sh
-./pintheon/setup_pintheon.sh
+# The web server in front of Pintheon is set up by the container image
+# (the pintheon_image_gen repository), not from here.
 
 # ufw reset
 # ufw default allow outgoing

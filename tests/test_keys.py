@@ -100,10 +100,14 @@ def test_app_routes_take_the_key_and_respect_its_limits(owner, machine, new_brow
         # writing needs more than reading
         assert app.post('/api_create_directory', data={'access_token': reader, 'name': 'x'}).status_code == 403
         assert app.post('/api_create_directory', data={'access_token': writer, 'name': 'x'}).status_code == 200
+        publisher = new_key(owner, name='Publisher', files='write', homepage=True)
         for route in ('/api_upload', '/api/upload_folder', '/api_upload_homepage'):
             assert app.post(route, data={'access_token': reader}).status_code == 403, route
             assert app.post(route).status_code == 401, route
-            assert app.post(route, data={'access_token': writer}).status_code == 400, route   # allowed in, but no file was sent
+            assert app.post(route, data={'access_token': publisher}).status_code == 400, route   # allowed in, but no file was sent
+        # Adding files is not enough to replace what every visitor runs.
+        assert app.post('/api_upload', data={'access_token': writer}).status_code == 400
+        assert app.post('/api_upload_homepage', data={'access_token': writer}).status_code == 403
         assert app.post('/api_publish_directory', data={'access_token': reader, 'directory': '/x'}).status_code == 403
     finally:
         del machine.list_mfs_directories, machine.create_mfs_directory, machine.get_pinned_files_data

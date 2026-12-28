@@ -49,7 +49,7 @@ limiter = Limiter(
     storage_uri="memory://",
 )
 MEGABYTE = (2 ** 10) ** 2
-app.config['MAX_CONTENT_LENGTH'] = None
+app.config['MAX_CONTENT_LENGTH'] = (config.MAX_UPLOAD_MB + 1) * MEGABYTE
 app.config['MAX_FORM_MEMORY_SIZE'] = 200 * MEGABYTE
 
 # No app-wide CORS: session routes are same-origin only. The access-token API
@@ -172,34 +172,33 @@ def require_token_verification(pub_field, token_field, source='json'):
         return wrapper
     return decorator
 
+ADMIN_HOSTS = {'localhost', '127.0.0.1', '::1', 'local.pintheon.com'} | config.ADMIN_HOSTS
+
+
+def _host_name(value):
+    """The name in a Host header: lower case, without the port."""
+    value = (value or '').strip().lower()
+    if value.startswith('['):
+        return value[1:].split(']')[0]
+    return value.rsplit(':', 1)[0] if value.count(':') == 1 else value
+
+
+def _admin_host_refused():
+    """True unless the request names this machine. The admin interface answers
+    to a short list of names, not to everything except the public one."""
+    names = [_host_name(request.headers.get('Host'))]
+    forwarded = request.headers.get('X-Forwarded-Host')
+    if forwarded:
+        names.append(_host_name(forwarded.split(',')[0]))
+    return any(name not in ADMIN_HOSTS for name in names)
+
+
 def require_local_access(f):
-    """Decorator to restrict access to local requests only (not custom domain)"""
+    """Refuse a request that did not come by one of this machine's own names."""
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        host = request.headers.get('Host', '')
-        forwarded_host = request.headers.get('X-Forwarded-Host', '')
-        
-        # Get the current custom hostname from Pintheon
-        custom_host = PINTHEON.url_host if PINTHEON.url_host else None
-        port = str(config.PORT)
-
-        # Extract hostname from custom_host (strip protocol if present)
-        custom_hostname = custom_host
-        if custom_host and custom_host.startswith(('http://', 'https://')):
-            from urllib.parse import urlparse
-            parsed = urlparse(custom_host)
-            custom_hostname = parsed.netloc or parsed.hostname
-
-        # If no custom hostname is set (still localhost), allow access
-        local_hosts = ['localhost', '127.0.0.1', f'localhost:{port}', f'127.0.0.1:{port}']
-        if not custom_hostname or custom_hostname in local_hosts:
-            return f(*args, **kwargs)
-
-        # Check if request is coming through the custom domain — block it
-        for request_host in [host, forwarded_host]:
-            if request_host and custom_hostname in request_host:
-                raise Forbidden()
-
+        if _admin_host_refused():
+            raise Forbidden()
         return f(*args, **kwargs)
     return decorated_function
 
@@ -397,36 +396,35 @@ def _is_safe_zip_member(member_name, target_dir):
     # Check if the member path starts with the target directory
     return member_path.startswith(target_dir + os.sep) or member_path == target_dir
 
+SITE_MAX_BYTES = 200 * MEGABYTE
+SITE_MAX_FILES = 5000
+
+
 def _extract_zip_to_homepage(zip_file):
-    """Extract uploaded ZIP file to custom homepage directory"""
+    """Replace the uploaded website with the contents of a ZIP file. The
+    archive is checked whole before the site in place is touched."""
     try:
-        # Clear existing homepage
-        if os.path.exists(CUSTOM_HOMEPAGE_PATH):
-            shutil.rmtree(CUSTOM_HOMEPAGE_PATH)
-        os.makedirs(CUSTOM_HOMEPAGE_PATH, exist_ok=True)
-
-        # Extract ZIP file with path traversal protection
         with zipfile.ZipFile(zip_file, 'r') as zip_ref:
-            for member in zip_ref.namelist():
-                # Check for path traversal attempts
-                if not _is_safe_zip_member(member, CUSTOM_HOMEPAGE_PATH):
-                    print(f"WARNING: Skipping potentially unsafe ZIP member: {member}")
-                    continue
-                # Extract only safe members
+            members = zip_ref.infolist()
+            # What an archive says it expands to is the most it can write:
+            # extraction stops at that size.
+            if len(members) > SITE_MAX_FILES or sum(member.file_size for member in members) > SITE_MAX_BYTES:
+                print("Refusing a website archive that expands beyond the limit")
+                return False
+            if not all(_is_safe_zip_member(member.filename, CUSTOM_HOMEPAGE_PATH) for member in members):
+                print("Refusing a website archive with a path outside the site")
+                return False
+
+            if os.path.exists(CUSTOM_HOMEPAGE_PATH):
+                shutil.rmtree(CUSTOM_HOMEPAGE_PATH)
+            os.makedirs(CUSTOM_HOMEPAGE_PATH, exist_ok=True)
+            for member in members:
                 zip_ref.extract(member, CUSTOM_HOMEPAGE_PATH)
-
-        # Debug: List extracted files
-        print(f"DEBUG: Extracted files in {CUSTOM_HOMEPAGE_PATH}:")
-        for root, dirs, files in os.walk(CUSTOM_HOMEPAGE_PATH):
-            for file in files:
-                rel_path = os.path.relpath(os.path.join(root, file), CUSTOM_HOMEPAGE_PATH)
-                print(f"DEBUG:   {rel_path}")
-
         return True
     except Exception as e:
         print(f"Error extracting ZIP file: {e}")
         return False
-        
+
 
 
 ##ERROR HANDLING##
@@ -595,20 +593,8 @@ def _admin_page(page, session_data, preview=False):
 
 @app.route('/admin')
 def admin():
-    # Access check FIRST
-    host = request.headers.get('Host', '')
-    forwarded_host = request.headers.get('X-Forwarded-Host', '')
-    custom_host = PINTHEON.url_host if PINTHEON.url_host else None
-    port = str(config.PORT)
-    custom_hostname = custom_host
-    if custom_host and custom_host.startswith(('http://', 'https://')):
-        from urllib.parse import urlparse
-        parsed = urlparse(custom_host)
-        custom_hostname = parsed.netloc or parsed.hostname
-    local_hosts = ['localhost', '127.0.0.1', f'localhost:{port}', f'127.0.0.1:{port}']
-    if custom_hostname and custom_hostname not in local_hosts:
-        if (host and custom_hostname in host) or (forwarded_host and custom_hostname in forwarded_host):
-            raise Forbidden()
+    if _admin_host_refused():
+        raise Forbidden()
     print('-----------------------------------')
     print(PINTHEON.state)
     print(PINTHEON.soroban_online())
@@ -632,7 +618,9 @@ def admin():
         PINTHEON.expire_session()
 
     pub = PINTHEON.session_pub
-    if not PINTHEON.logged_in:
+    # A login form that is already open keeps working: loading the page again,
+    # by the owner or by anyone else, does not replace the session it was given.
+    if not PINTHEON.logged_in and not PINTHEON.pending_session_fresh():
         pub = PINTHEON.new_session()
 
     page = PINTHEON.active_page
@@ -777,6 +765,8 @@ def establish():
 @require_fields(['token', 'client_pub', 'auth_token', 'generator_pub', 'vault_key'], source='json')
 def authorize():
     data = request.get_json()
+    if not all(isinstance(value, str) for value in data.values()):
+        abort(400)
     if not PINTHEON.state == 'idle':
         abort(403)
     if PINTHEON.session_expired():
@@ -808,6 +798,8 @@ def authorize():
 @require_fields(['token', 'auth_token', 'client_pub'], source='json')
 def authorized():
     data = request.get_json()
+    if not all(isinstance(value, str) for value in data.values()):
+        abort(400)
     if PINTHEON.session_expired():
         PINTHEON.expire_session()
         abort(403)
@@ -2188,6 +2180,9 @@ def homepage_status():
 def api_upload_homepage():
     """Upload a ZIP file containing the custom homepage, for an app with a key."""
     _key_for_files('write')
+    # The homepage is what every visitor runs, so adding files is not enough.
+    if not _presented_key()['permissions'].get('homepage'):
+        _refuse('This key is not allowed to replace the homepage.', 403)
     
     if 'file' not in request.files:
         return jsonify({'error': 'No file uploaded'}), 400
@@ -2304,4 +2299,9 @@ def api_heartbeat():
 if __name__ == '__main__':
     if config.PREVIEW:
         print(f'Preview of the admin UI: http://{config.HOST}:{config.PORT}/preview')
-    app.run(host=config.HOST, port=config.PORT, debug=config.DEBUG)
+    # The debugger runs code for whoever can reach it, so it is only ever
+    # offered on this machine.
+    debugger = config.DEBUG and config.HOST in ('127.0.0.1', 'localhost', '::1')
+    if config.DEBUG and not debugger:
+        print(f'The debugger is off: {config.HOST} is reachable from other machines.')
+    app.run(host=config.HOST, port=config.PORT, debug=debugger)

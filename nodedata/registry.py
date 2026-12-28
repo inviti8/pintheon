@@ -50,7 +50,8 @@ def clean_permissions(given):
         if not isinstance(database_id, str) or not _DATABASE_ID.match(database_id) or level not in DATA_LEVELS:
             raise DataError('A permission is not understood.')
         only[database_id] = level
-    return {'files': files, 'databases': databases, 'only': only, 'create_databases': given.get('create_databases') is True}
+    return {'files': files, 'databases': databases, 'only': only, 'create_databases': given.get('create_databases') is True,
+            'homepage': given.get('homepage') is True}
 
 
 def allows_files(key, need):

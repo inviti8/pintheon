@@ -131,7 +131,7 @@ const csvCell = (value) => {
     return /[",\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
 };
 
-const NO_ACCESS = { files: 'none', databases: 'none', only: {}, create_databases: false };
+const NO_ACCESS = { files: 'none', databases: 'none', only: {}, create_databases: false, homepage: false };
 let keys = [
     { id: 'k1', name: 'Glasswing', hint: 'pk_Gw3x', permissions: { ...NO_ACCESS, files: 'write' }, created: stamp(), expires: null, last_used: stamp() },
     { id: 'k2', name: 'Shop agent', hint: 'pk_9fQa', permissions: { ...NO_ACCESS, only: { [databases[0].id]: 'structure' }, create_databases: true }, created: stamp(), expires: null, last_used: null },

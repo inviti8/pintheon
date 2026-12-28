@@ -87,6 +87,14 @@ PORT = int(os.getenv('PINTHEON_PORT', '5000' if DEBUG else '9999'))
 HOST = os.getenv('PINTHEON_HOST', '127.0.0.1' if DEBUG else '0.0.0.0')
 
 
+# Names the admin interface answers to, besides this machine's own. Anything
+# else in the Host header is refused, which is what stops a web page that
+# points its own domain at 127.0.0.1 from talking to the admin port.
+ADMIN_HOSTS = {h.strip().lower() for h in os.getenv('PINTHEON_ADMIN_HOSTS', '').split(',') if h.strip()}
+# The largest request the app reads, in megabytes.
+MAX_UPLOAD_MB = int(os.getenv('PINTHEON_MAX_UPLOAD_MB', '200'))
+
+
 # --- Ensure directories exist ---
 # The IPFS repository belongs to Kubo, which creates it; Pintheon only talks to
 # the daemon over HTTP and never touches the repository itself.

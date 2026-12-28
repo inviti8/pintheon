@@ -21,6 +21,7 @@ const summary = (permissions, names) => {
     if (permissions.databases !== 'none') parts.push('all databases: ' + DATA_SHORT[permissions.databases]);
     Object.entries(permissions.only).forEach(([id, level]) => parts.push((names[id] || 'a deleted database') + ': ' + DATA_SHORT[level]));
     if (permissions.create_databases) parts.push('creates databases');
+    if (permissions.homepage) parts.push('replaces the homepage');
     return parts.length ? parts.join('; ') : 'nothing';
 };
 
@@ -30,6 +31,7 @@ const AddDialog = ({ databases, onDone, onClose }) => {
     const [data, setData] = useState('none');
     const [only, setOnly] = useState({});
     const [create, setCreate] = useState(false);
+    const [homepage, setHomepage] = useState(false);
     const [hours, setHours] = useState('');
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState(null);
@@ -42,7 +44,7 @@ const AddDialog = ({ databases, onDone, onClose }) => {
         try {
             const result = await call('create_key', {
                 name,
-                permissions: { files, databases: data, only: Object.fromEntries(Object.entries(only).filter(([, level]) => level)), create_databases: create },
+                permissions: { files, databases: data, only: Object.fromEntries(Object.entries(only).filter(([, level]) => level)), create_databases: create, homepage: files === 'write' && homepage },
                 expires_hours: hours === '' ? null : Number(hours),
             });
             setSecret(result.secret);
@@ -81,6 +83,11 @@ const AddDialog = ({ databases, onDone, onClose }) => {
                         ${DATA.map(([id, label]) => html`<option value=${id}>${label}</option>`)}
                     </select>
                 <//>
+                ${files === 'write' ? html`
+                    <label class="check">
+                        <input type="checkbox" checked=${homepage} onChange=${(e) => setHomepage(e.target.checked)} />
+                        May replace the homepage that every visitor sees
+                    </label>` : null}
                 ${databases.map((d) => html`
                     <${Field} key=${d.id} label=${'Database: ' + d.name}>
                         <select value=${only[d.id] || ''} onChange=${(e) => setOnly({ ...only, [d.id]: e.target.value })}>

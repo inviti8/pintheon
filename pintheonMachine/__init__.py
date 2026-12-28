@@ -430,12 +430,14 @@ class PintheonMachine(object):
         return result
                 
     def token_not_expired(self, b64_pub, client_token):
-        v = Verifier()
-        client_mac = Macaroon.deserialize(client_token)
-        client_mac.inspect()
-        v.satisfy_general(self.check_time)
-
-        return v.verify(client_mac, self.generate_shared_session_secret(b64_pub))
+        # Anything that is not a token, or not a key, is simply not valid.
+        try:
+            v = Verifier()
+            client_mac = Macaroon.deserialize(client_token)
+            v.satisfy_general(self.check_time)
+            return v.verify(client_mac, self.generate_shared_session_secret(b64_pub))
+        except Exception:
+            return False
     
     def is_session_client(self, b64_pub):
         """True if b64_pub may act for the current session.
@@ -477,16 +479,13 @@ class PintheonMachine(object):
         return self.verify_session_token(b64_pub, client_token)
 
     def verify_generator(self, client_generator_pub, client_root_token):
-        result = False
-        server_mac = Macaroon.deserialize(self.root_token)
-        client_mac = Macaroon.deserialize(client_root_token)
-
-        server_mac.add_first_party_caveat('nonce == '+self.session_nonce)
-
-        if client_generator_pub == self._client_node_pub and hmac.compare_digest(server_mac.signature, client_mac.signature):
-            result = True
-        
-        return result
+        try:
+            server_mac = Macaroon.deserialize(self.root_token)
+            client_mac = Macaroon.deserialize(client_root_token)
+            server_mac.add_first_party_caveat('nonce == '+self.session_nonce)
+            return client_generator_pub == self._client_node_pub and hmac.compare_digest(server_mac.signature, client_mac.signature)
+        except Exception:
+            return False
     
     def verify_authorization(self, b64_pub, client_token):
         result = False
@@ -494,19 +493,19 @@ class PintheonMachine(object):
         if not self.is_session_client(b64_pub) or self.auth_nonce is None:
             return False
 
-        client_mac = Macaroon.deserialize(client_token)
+        try:
+            client_mac = Macaroon.deserialize(client_token)
+            mac = Macaroon(
+                location=client_mac.location,
+                identifier=client_mac.identifier,
+                key=self.generate_shared_session_secret(b64_pub)
+            )
+            mac.add_first_party_caveat('nonce == '+self.auth_nonce)
+            mac.add_first_party_caveat('time < '+ str(self.session_ends))
+            result = hmac.compare_digest(mac.signature, client_mac.signature)
+        except Exception:
+            result = False
 
-        mac = Macaroon(
-            location=client_mac.location,
-            identifier=client_mac.identifier,
-            key=self.generate_shared_session_secret(b64_pub)
-        )
-        mac.add_first_party_caveat('nonce == '+self.auth_nonce)
-        mac.add_first_party_caveat('time < '+ str(self.session_ends))
-
-        if hmac.compare_digest(mac.signature, client_mac.signature):
-            result = True
-        
         return result
     
     def hash_key(self, key):
@@ -530,6 +529,14 @@ class PintheonMachine(object):
 
         return self.session_pub
     
+    def pending_session_fresh(self, minutes=30):
+        """True while a session handed to a login form is recent enough to
+        keep. Replacing it on every page load would let anyone who can load
+        the page break a login that is under way."""
+        if not self.session_pub or self.session_started is None or self.session_ends is None:
+            return False
+        return datetime.now() - self.session_started < timedelta(minutes=minutes)
+
     def end_session(self):
         self.session_active = False
         self.logged_in = False
