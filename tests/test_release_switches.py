@@ -109,3 +109,15 @@ def test_opus_is_not_shown_or_read_while_off():
 
     machine.OPUS_ENABLED = True
     assert machine._shown_tokens(tokens) == tokens
+
+
+def test_a_contract_refusal_is_told_plainly():
+    machine = RealMachine.__new__(RealMachine)
+    raw = 'HostError: Error(WasmVm, InvalidAction) ... data:["unauthorized: members only"] ...'
+    machine._safe_contract_call = lambda func, *a, **kw: {'success': False, 'error': raw}
+    outcome, tx = machine._contract_tx(lambda: None)
+    assert tx is None and outcome['status'] == 'failed'
+    assert 'members of the Heavymeta Collective' in outcome['error'] and 'HostError' not in outcome['error']
+
+    machine._safe_contract_call = lambda func, *a, **kw: {'success': False, 'error': 'something else'}
+    assert machine._contract_tx(lambda: None)[0]['error'] == 'something else'

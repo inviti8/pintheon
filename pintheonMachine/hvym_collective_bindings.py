@@ -69,16 +69,19 @@ class RemoveEvent:
 
 
 class PublishFileEvent:
+    caller: Address
     ipfs_hash: bytes
     publisher: bytes
 
-    def __init__(self, ipfs_hash: bytes, publisher: bytes):
+    def __init__(self, caller: Union[Address, str], ipfs_hash: bytes, publisher: bytes):
+        self.caller = caller
         self.ipfs_hash = ipfs_hash
         self.publisher = publisher
 
     def to_scval(self) -> xdr.SCVal:
         return scval.to_struct(
             {
+                "caller": scval.to_address(self.caller),
                 "ipfs_hash": scval.to_string(self.ipfs_hash),
                 "publisher": scval.to_string(self.publisher),
             }
@@ -88,6 +91,7 @@ class PublishFileEvent:
     def from_scval(cls, val: xdr.SCVal):
         elements = scval.from_struct(val)
         return cls(
+            scval.from_address(elements["caller"]),
             scval.from_string(elements["ipfs_hash"]),
             scval.from_string(elements["publisher"]),
         )
@@ -95,18 +99,30 @@ class PublishFileEvent:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, PublishFileEvent):
             return NotImplemented
-        return self.ipfs_hash == other.ipfs_hash and self.publisher == other.publisher
+        return (
+            self.caller == other.caller
+            and self.ipfs_hash == other.ipfs_hash
+            and self.publisher == other.publisher
+        )
 
     def __hash__(self) -> int:
-        return hash((self.ipfs_hash, self.publisher))
+        return hash((self.caller, self.ipfs_hash, self.publisher))
 
 
 class PublishEncryptedEvent:
+    caller: Address
     ipfs_hash: bytes
     publisher: bytes
     recipient: bytes
 
-    def __init__(self, ipfs_hash: bytes, publisher: bytes, recipient: bytes):
+    def __init__(
+        self,
+        caller: Union[Address, str],
+        ipfs_hash: bytes,
+        publisher: bytes,
+        recipient: bytes,
+    ):
+        self.caller = caller
         self.ipfs_hash = ipfs_hash
         self.publisher = publisher
         self.recipient = recipient
@@ -114,6 +130,7 @@ class PublishEncryptedEvent:
     def to_scval(self) -> xdr.SCVal:
         return scval.to_struct(
             {
+                "caller": scval.to_address(self.caller),
                 "ipfs_hash": scval.to_string(self.ipfs_hash),
                 "publisher": scval.to_string(self.publisher),
                 "recipient": scval.to_string(self.recipient),
@@ -124,6 +141,7 @@ class PublishEncryptedEvent:
     def from_scval(cls, val: xdr.SCVal):
         elements = scval.from_struct(val)
         return cls(
+            scval.from_address(elements["caller"]),
             scval.from_string(elements["ipfs_hash"]),
             scval.from_string(elements["publisher"]),
             scval.from_string(elements["recipient"]),
@@ -133,13 +151,14 @@ class PublishEncryptedEvent:
         if not isinstance(other, PublishEncryptedEvent):
             return NotImplemented
         return (
-            self.ipfs_hash == other.ipfs_hash
+            self.caller == other.caller
+            and self.ipfs_hash == other.ipfs_hash
             and self.publisher == other.publisher
             and self.recipient == other.recipient
         )
 
     def __hash__(self) -> int:
-        return hash((self.ipfs_hash, self.publisher, self.recipient))
+        return hash((self.caller, self.ipfs_hash, self.publisher, self.recipient))
 
 
 class AdminEvent:
@@ -170,6 +189,8 @@ class DatakeyKind(Enum):
     Collective = "Collective"
     Admin = "Admin"
     AdminList = "AdminList"
+    Published = "Published"
+    LastReward = "LastReward"
 
 
 class Datakey:
@@ -177,9 +198,13 @@ class Datakey:
         self,
         kind: DatakeyKind,
         member: Optional[Union[Address, str]] = None,
+        published: Optional[Tuple[Union[Address, str], bytes]] = None,
+        last_reward: Optional[Union[Address, str]] = None,
     ):
         self.kind = kind
         self.member = member
+        self.published = published
+        self.last_reward = last_reward
 
     def to_scval(self) -> xdr.SCVal:
         if self.kind == DatakeyKind.Member:
@@ -191,6 +216,18 @@ class Datakey:
             return scval.to_enum(self.kind.name, None)
         if self.kind == DatakeyKind.AdminList:
             return scval.to_enum(self.kind.name, None)
+        if self.kind == DatakeyKind.Published:
+            assert isinstance(self.published, tuple)
+            return scval.to_enum(
+                self.kind.name,
+                [
+                    scval.to_address(self.published[0]),
+                    scval.to_string(self.published[1]),
+                ],
+            )
+        if self.kind == DatakeyKind.LastReward:
+            assert self.last_reward is not None
+            return scval.to_enum(self.kind.name, scval.to_address(self.last_reward))
         raise ValueError(f"Invalid kind: {self.kind}")
 
     @classmethod
@@ -206,6 +243,18 @@ class Datakey:
             return cls(kind)
         if kind == DatakeyKind.AdminList:
             return cls(kind)
+        if kind == DatakeyKind.Published:
+            assert elements[1] is not None and isinstance(elements[1], list)
+            return cls(
+                kind,
+                published=(
+                    scval.from_address(elements[1][0]),
+                    scval.from_string(elements[1][1]),
+                ),
+            )
+        if kind == DatakeyKind.LastReward:
+            assert elements[1] is not None and isinstance(elements[1], xdr.SCVal)
+            return cls(kind, last_reward=scval.from_address(elements[1]))
         raise ValueError(f"Invalid kind: {kind}")
 
     def __eq__(self, other: object) -> bool:
@@ -215,11 +264,19 @@ class Datakey:
             return False
         if self.kind == DatakeyKind.Member:
             return self.member == other.member
+        if self.kind == DatakeyKind.Published:
+            return self.published == other.published
+        if self.kind == DatakeyKind.LastReward:
+            return self.last_reward == other.last_reward
         return True
 
     def __hash__(self) -> int:
         if self.kind == DatakeyKind.Member:
             return hash((self.kind, self.member))
+        if self.kind == DatakeyKind.Published:
+            return hash((self.kind, self.published))
+        if self.kind == DatakeyKind.LastReward:
+            return hash((self.kind, self.last_reward))
         return hash(self.kind)
 
 
@@ -731,6 +788,32 @@ class Client(ContractClient):
             restore=restore,
         )
 
+    def next_reward_at(
+        self,
+        member: Union[Address, str],
+        source: Union[str, MuxedAccount] = NULL_ACCOUNT,
+        signer: Optional[Keypair] = None,
+        base_fee: int = 100,
+        transaction_timeout: int = 300,
+        submit_timeout: int = 30,
+        simulate: bool = True,
+        restore: bool = True,
+    ) -> AssembledTransaction[int]:
+        """Ledger timestamp from which `member`'s next deploy_ipfs_token earns
+        the OPUS reward. 0 if it has never been paid one (so: now)."""
+        return self.invoke(
+            "next_reward_at",
+            [scval.to_address(member)],
+            parse_result_xdr_fn=lambda v: scval.from_uint64(v),
+            source=source,
+            signer=signer,
+            base_fee=base_fee,
+            transaction_timeout=transaction_timeout,
+            submit_timeout=submit_timeout,
+            simulate=simulate,
+            restore=restore,
+        )
+
     def publish_file(
         self,
         caller: Union[Address, str],
@@ -744,6 +827,10 @@ class Client(ContractClient):
         simulate: bool = True,
         restore: bool = True,
     ) -> AssembledTransaction[None]:
+        """Publish a file. Members only. `publisher` is free text supplied by
+        the caller (nodes pass their encryption public key); the event also
+        carries `caller`, the account that signed. Readers must key on
+        `caller` and treat `publisher` only as that caller's claim."""
         return self.invoke(
             "publish_file",
             [
@@ -775,6 +862,9 @@ class Client(ContractClient):
         simulate: bool = True,
         restore: bool = True,
     ) -> AssembledTransaction[None]:
+        """Publish an encrypted share. Members only. `publisher` and
+        `recipient` are not verified; the event also carries `caller`, the
+        account that signed, and readers must key on that."""
         return self.invoke(
             "publish_encrypted_share",
             [
@@ -819,6 +909,85 @@ class Client(ContractClient):
                 scval.to_address(opus_contract_id),
                 scval.to_uint32(initial_alloc),
             ],
+            parse_result_xdr_fn=lambda v: scval.from_bool(v),
+            source=source,
+            signer=signer,
+            base_fee=base_fee,
+            transaction_timeout=transaction_timeout,
+            submit_timeout=submit_timeout,
+            simulate=simulate,
+            restore=restore,
+        )
+
+    def withdraw_opus(
+        self,
+        caller: Union[Address, str],
+        recipient: Union[Address, str],
+        source: Union[str, MuxedAccount] = NULL_ACCOUNT,
+        signer: Optional[Keypair] = None,
+        base_fee: int = 100,
+        transaction_timeout: int = 300,
+        submit_timeout: int = 30,
+        simulate: bool = True,
+        restore: bool = True,
+    ) -> AssembledTransaction[int]:
+        """Admin: send the collective's own OPUS balance (its share of the
+        rewards it has minted) to `recipient`. Returns the amount sent."""
+        return self.invoke(
+            "withdraw_opus",
+            [scval.to_address(caller), scval.to_address(recipient)],
+            parse_result_xdr_fn=lambda v: scval.from_int128(v),
+            source=source,
+            signer=signer,
+            base_fee=base_fee,
+            transaction_timeout=transaction_timeout,
+            submit_timeout=submit_timeout,
+            simulate=simulate,
+            restore=restore,
+        )
+
+    def set_opus_admin(
+        self,
+        caller: Union[Address, str],
+        new_admin: Union[Address, str],
+        source: Union[str, MuxedAccount] = NULL_ACCOUNT,
+        signer: Optional[Keypair] = None,
+        base_fee: int = 100,
+        transaction_timeout: int = 300,
+        submit_timeout: int = 30,
+        simulate: bool = True,
+        restore: bool = True,
+    ) -> AssembledTransaction[bool]:
+        """Initial admin only: hand OPUS mint authority to `new_admin` (a
+        replacement collective, a multisig). This cannot be undone from here,
+        and afterwards deploy_ipfs_token deploys tokens without a reward."""
+        return self.invoke(
+            "set_opus_admin",
+            [scval.to_address(caller), scval.to_address(new_admin)],
+            parse_result_xdr_fn=lambda v: scval.from_bool(v),
+            source=source,
+            signer=signer,
+            base_fee=base_fee,
+            transaction_timeout=transaction_timeout,
+            submit_timeout=submit_timeout,
+            simulate=simulate,
+            restore=restore,
+        )
+
+    def is_opus_admin(
+        self,
+        source: Union[str, MuxedAccount] = NULL_ACCOUNT,
+        signer: Optional[Keypair] = None,
+        base_fee: int = 100,
+        transaction_timeout: int = 300,
+        submit_timeout: int = 30,
+        simulate: bool = True,
+        restore: bool = True,
+    ) -> AssembledTransaction[bool]:
+        """False once set_opus_admin has moved mint authority away."""
+        return self.invoke(
+            "is_opus_admin",
+            [],
             parse_result_xdr_fn=lambda v: scval.from_bool(v),
             source=source,
             signer=signer,
@@ -1049,6 +1218,56 @@ class Client(ContractClient):
             "remove_admin",
             [scval.to_address(caller), scval.to_address(admin_to_remove)],
             parse_result_xdr_fn=lambda v: scval.from_bool(v),
+            source=source,
+            signer=signer,
+            base_fee=base_fee,
+            transaction_timeout=transaction_timeout,
+            submit_timeout=submit_timeout,
+            simulate=simulate,
+            restore=restore,
+        )
+
+    def extend_ttl(
+        self,
+        source: Union[str, MuxedAccount] = NULL_ACCOUNT,
+        signer: Optional[Keypair] = None,
+        base_fee: int = 100,
+        transaction_timeout: int = 300,
+        submit_timeout: int = 30,
+        simulate: bool = True,
+        restore: bool = True,
+    ) -> AssembledTransaction[None]:
+        """Anyone may call this to keep the contract alive: extends the lifetime
+        of the contract instance, its configuration and its admin list."""
+        return self.invoke(
+            "extend_ttl",
+            [],
+            parse_result_xdr_fn=lambda _: None,
+            source=source,
+            signer=signer,
+            base_fee=base_fee,
+            transaction_timeout=transaction_timeout,
+            submit_timeout=submit_timeout,
+            simulate=simulate,
+            restore=restore,
+        )
+
+    def extend_member_ttl(
+        self,
+        member: Union[Address, str],
+        source: Union[str, MuxedAccount] = NULL_ACCOUNT,
+        signer: Optional[Keypair] = None,
+        base_fee: int = 100,
+        transaction_timeout: int = 300,
+        submit_timeout: int = 30,
+        simulate: bool = True,
+        restore: bool = True,
+    ) -> AssembledTransaction[None]:
+        """Anyone may call this to extend the lifetime of a member's entries."""
+        return self.invoke(
+            "extend_member_ttl",
+            [scval.to_address(member)],
+            parse_result_xdr_fn=lambda _: None,
             source=source,
             signer=signer,
             base_fee=base_fee,
@@ -1417,6 +1636,32 @@ class ClientAsync(ContractClientAsync):
             restore=restore,
         )
 
+    async def next_reward_at(
+        self,
+        member: Union[Address, str],
+        source: Union[str, MuxedAccount] = NULL_ACCOUNT,
+        signer: Optional[Keypair] = None,
+        base_fee: int = 100,
+        transaction_timeout: int = 300,
+        submit_timeout: int = 30,
+        simulate: bool = True,
+        restore: bool = True,
+    ) -> AssembledTransactionAsync[int]:
+        """Ledger timestamp from which `member`'s next deploy_ipfs_token earns
+        the OPUS reward. 0 if it has never been paid one (so: now)."""
+        return await self.invoke(
+            "next_reward_at",
+            [scval.to_address(member)],
+            parse_result_xdr_fn=lambda v: scval.from_uint64(v),
+            source=source,
+            signer=signer,
+            base_fee=base_fee,
+            transaction_timeout=transaction_timeout,
+            submit_timeout=submit_timeout,
+            simulate=simulate,
+            restore=restore,
+        )
+
     async def publish_file(
         self,
         caller: Union[Address, str],
@@ -1430,6 +1675,10 @@ class ClientAsync(ContractClientAsync):
         simulate: bool = True,
         restore: bool = True,
     ) -> AssembledTransactionAsync[None]:
+        """Publish a file. Members only. `publisher` is free text supplied by
+        the caller (nodes pass their encryption public key); the event also
+        carries `caller`, the account that signed. Readers must key on
+        `caller` and treat `publisher` only as that caller's claim."""
         return await self.invoke(
             "publish_file",
             [
@@ -1461,6 +1710,9 @@ class ClientAsync(ContractClientAsync):
         simulate: bool = True,
         restore: bool = True,
     ) -> AssembledTransactionAsync[None]:
+        """Publish an encrypted share. Members only. `publisher` and
+        `recipient` are not verified; the event also carries `caller`, the
+        account that signed, and readers must key on that."""
         return await self.invoke(
             "publish_encrypted_share",
             [
@@ -1505,6 +1757,85 @@ class ClientAsync(ContractClientAsync):
                 scval.to_address(opus_contract_id),
                 scval.to_uint32(initial_alloc),
             ],
+            parse_result_xdr_fn=lambda v: scval.from_bool(v),
+            source=source,
+            signer=signer,
+            base_fee=base_fee,
+            transaction_timeout=transaction_timeout,
+            submit_timeout=submit_timeout,
+            simulate=simulate,
+            restore=restore,
+        )
+
+    async def withdraw_opus(
+        self,
+        caller: Union[Address, str],
+        recipient: Union[Address, str],
+        source: Union[str, MuxedAccount] = NULL_ACCOUNT,
+        signer: Optional[Keypair] = None,
+        base_fee: int = 100,
+        transaction_timeout: int = 300,
+        submit_timeout: int = 30,
+        simulate: bool = True,
+        restore: bool = True,
+    ) -> AssembledTransactionAsync[int]:
+        """Admin: send the collective's own OPUS balance (its share of the
+        rewards it has minted) to `recipient`. Returns the amount sent."""
+        return await self.invoke(
+            "withdraw_opus",
+            [scval.to_address(caller), scval.to_address(recipient)],
+            parse_result_xdr_fn=lambda v: scval.from_int128(v),
+            source=source,
+            signer=signer,
+            base_fee=base_fee,
+            transaction_timeout=transaction_timeout,
+            submit_timeout=submit_timeout,
+            simulate=simulate,
+            restore=restore,
+        )
+
+    async def set_opus_admin(
+        self,
+        caller: Union[Address, str],
+        new_admin: Union[Address, str],
+        source: Union[str, MuxedAccount] = NULL_ACCOUNT,
+        signer: Optional[Keypair] = None,
+        base_fee: int = 100,
+        transaction_timeout: int = 300,
+        submit_timeout: int = 30,
+        simulate: bool = True,
+        restore: bool = True,
+    ) -> AssembledTransactionAsync[bool]:
+        """Initial admin only: hand OPUS mint authority to `new_admin` (a
+        replacement collective, a multisig). This cannot be undone from here,
+        and afterwards deploy_ipfs_token deploys tokens without a reward."""
+        return await self.invoke(
+            "set_opus_admin",
+            [scval.to_address(caller), scval.to_address(new_admin)],
+            parse_result_xdr_fn=lambda v: scval.from_bool(v),
+            source=source,
+            signer=signer,
+            base_fee=base_fee,
+            transaction_timeout=transaction_timeout,
+            submit_timeout=submit_timeout,
+            simulate=simulate,
+            restore=restore,
+        )
+
+    async def is_opus_admin(
+        self,
+        source: Union[str, MuxedAccount] = NULL_ACCOUNT,
+        signer: Optional[Keypair] = None,
+        base_fee: int = 100,
+        transaction_timeout: int = 300,
+        submit_timeout: int = 30,
+        simulate: bool = True,
+        restore: bool = True,
+    ) -> AssembledTransactionAsync[bool]:
+        """False once set_opus_admin has moved mint authority away."""
+        return await self.invoke(
+            "is_opus_admin",
+            [],
             parse_result_xdr_fn=lambda v: scval.from_bool(v),
             source=source,
             signer=signer,
@@ -1735,6 +2066,56 @@ class ClientAsync(ContractClientAsync):
             "remove_admin",
             [scval.to_address(caller), scval.to_address(admin_to_remove)],
             parse_result_xdr_fn=lambda v: scval.from_bool(v),
+            source=source,
+            signer=signer,
+            base_fee=base_fee,
+            transaction_timeout=transaction_timeout,
+            submit_timeout=submit_timeout,
+            simulate=simulate,
+            restore=restore,
+        )
+
+    async def extend_ttl(
+        self,
+        source: Union[str, MuxedAccount] = NULL_ACCOUNT,
+        signer: Optional[Keypair] = None,
+        base_fee: int = 100,
+        transaction_timeout: int = 300,
+        submit_timeout: int = 30,
+        simulate: bool = True,
+        restore: bool = True,
+    ) -> AssembledTransactionAsync[None]:
+        """Anyone may call this to keep the contract alive: extends the lifetime
+        of the contract instance, its configuration and its admin list."""
+        return await self.invoke(
+            "extend_ttl",
+            [],
+            parse_result_xdr_fn=lambda _: None,
+            source=source,
+            signer=signer,
+            base_fee=base_fee,
+            transaction_timeout=transaction_timeout,
+            submit_timeout=submit_timeout,
+            simulate=simulate,
+            restore=restore,
+        )
+
+    async def extend_member_ttl(
+        self,
+        member: Union[Address, str],
+        source: Union[str, MuxedAccount] = NULL_ACCOUNT,
+        signer: Optional[Keypair] = None,
+        base_fee: int = 100,
+        transaction_timeout: int = 300,
+        submit_timeout: int = 30,
+        simulate: bool = True,
+        restore: bool = True,
+    ) -> AssembledTransactionAsync[None]:
+        """Anyone may call this to extend the lifetime of a member's entries."""
+        return await self.invoke(
+            "extend_member_ttl",
+            [scval.to_address(member)],
+            parse_result_xdr_fn=lambda _: None,
             source=source,
             signer=signer,
             base_fee=base_fee,

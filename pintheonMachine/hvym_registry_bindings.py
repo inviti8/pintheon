@@ -469,6 +469,33 @@ class Client(ContractClient):
             restore=restore,
         )
 
+    def extend_ttl(
+        self,
+        source: Union[str, MuxedAccount] = NULL_ACCOUNT,
+        signer: Optional[Keypair] = None,
+        base_fee: int = 100,
+        transaction_timeout: int = 300,
+        submit_timeout: int = 30,
+        simulate: bool = True,
+        restore: bool = True,
+    ) -> AssembledTransaction[None]:
+        """Anyone may call this to keep the registry readable: extends the
+        lifetime of the contract instance, the admin list and every
+        registered contract ID on both networks. Nodes only ever read the
+        registry, so nothing else would extend these entries."""
+        return self.invoke(
+            "extend_ttl",
+            [],
+            parse_result_xdr_fn=lambda _: None,
+            source=source,
+            signer=signer,
+            base_fee=base_fee,
+            transaction_timeout=transaction_timeout,
+            submit_timeout=submit_timeout,
+            simulate=simulate,
+            restore=restore,
+        )
+
 
 class ClientAsync(ContractClientAsync):
     async def set_contract_id(
@@ -700,6 +727,33 @@ class ClientAsync(ContractClientAsync):
             parse_result_xdr_fn=lambda v: [
                 scval.from_address(e) for e in scval.from_vec(v)
             ],
+            source=source,
+            signer=signer,
+            base_fee=base_fee,
+            transaction_timeout=transaction_timeout,
+            submit_timeout=submit_timeout,
+            simulate=simulate,
+            restore=restore,
+        )
+
+    async def extend_ttl(
+        self,
+        source: Union[str, MuxedAccount] = NULL_ACCOUNT,
+        signer: Optional[Keypair] = None,
+        base_fee: int = 100,
+        transaction_timeout: int = 300,
+        submit_timeout: int = 30,
+        simulate: bool = True,
+        restore: bool = True,
+    ) -> AssembledTransactionAsync[None]:
+        """Anyone may call this to keep the registry readable: extends the
+        lifetime of the contract instance, the admin list and every
+        registered contract ID on both networks. Nodes only ever read the
+        registry, so nothing else would extend these entries."""
+        return await self.invoke(
+            "extend_ttl",
+            [],
+            parse_result_xdr_fn=lambda _: None,
             source=source,
             signer=signer,
             base_fee=base_fee,

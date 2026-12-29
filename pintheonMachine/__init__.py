@@ -81,7 +81,7 @@ MAINNET_SOROBAN_SERVER = 'https://mainnet.sorobanrpc.com'
 MAINNET_HORIZON_SERVER = 'https://horizon.stellar.org'
 
 # Registry contract lives on mainnet only — stores contract IDs for both networks
-REGISTRY_CONTRACT = 'CA6KQ5GYGI33VZB5IGWW7XXLLHR2MPEBWVDREU4P5ZGCSKRGHXBCRKXV'
+REGISTRY_CONTRACT = 'CABA6PSIFRW6AANXRLMMGDXRYQPAX3KDFJ7AK5ZLOE7W3KJF5ZZRVTUD'
 
 # Default timeout for IPFS API requests (in seconds)
 IPFS_API_TIMEOUT = 60
@@ -238,6 +238,10 @@ class PintheonMachine(object):
         registry = self._load_contract_ids_from_registry()
         if not registry:
             raise RuntimeError("Failed to load contract IDs from registry — cannot start without them")
+        missing = [name for name in ('hvym_collective', 'opus_token') if name not in registry]
+        if missing:
+            network_name = 'testnet' if self.use_testnet else 'mainnet'
+            raise RuntimeError(f"The contract registry has no {' or '.join(missing)} entry for {network_name} — cannot start without them")
         self.COLLECTIVE_ID = registry['hvym_collective']
         self.OPUS_ID = registry['opus_token']
         # The pinning service may be absent from the registry: it is then
@@ -954,6 +958,19 @@ class PintheonMachine(object):
         )
         return outcome
 
+    # What a contract says when it refuses, and what the owner is told.
+    CONTRACT_REFUSALS = (
+        ('members only', 'Only members of the Heavymeta Collective can do this, and this node\'s account is not a member.'),
+        ('publisher slot limit reached', 'This node already has as many pin requests open as the pinning service allows. Cancel one, or wait for one to finish.'),
+    )
+
+    def _plain_contract_error(self, error):
+        text = str(error)
+        for marker, plain in self.CONTRACT_REFUSALS:
+            if marker in text:
+                return plain
+        return error
+
     def _contract_tx(self, func, *args, **kwargs):
         """Simulate, sign, submit and wait for one contract call.
 
@@ -961,7 +978,7 @@ class PintheonMachine(object):
         """
         call_result = self._safe_contract_call(func, *args, **kwargs)
         if not call_result['success']:
-            return {'status': 'failed', 'hash': None, 'error': call_result['error']}, None
+            return {'status': 'failed', 'hash': None, 'error': self._plain_contract_error(call_result['error'])}, None
 
         tx = call_result['result']
         try:
