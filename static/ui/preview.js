@@ -26,12 +26,11 @@ const state = {
     customization: { current_theme: ['default', 'dark', 'light'].indexOf(document.documentElement.dataset.theme), themes: ['default', 'dark', 'light'], homepage_type: 0, homepage_types: ['none', 'ipfs-hash', 'upload'], homepage_hash: 'none' },
     token_info: [
         { Name: 'xlm', TokenId: 'XLM', Balance: 42.5 },
-        { Name: 'opus', TokenId: 'OPUS', Balance: 3 },
     ],
     directory_list: [{ name: 'photos', path: '/photos', ipns_hash: null, cid: id('Qm'), file_count: 1 }],
     file_list: [
         file('welcome.html', 'text/html', 2048),
-        file('harbour.jpg', 'image/jpeg', 3482112, { Directory: '/photos', Pinned: true, PinSlotId: 0, PinQty: 5, PinsRemaining: 2, PinOfferPrice: 1000000 }),
+        file('harbour.jpg', 'image/jpeg', 3482112, { Directory: '/photos' }),
         file('album.zip.7z', 'application/x-7z-compressed', 88211456, { Encrypted: true, ReceiverPub: id('G') }),
         file('score.pdf', 'application/pdf', 734003, { ContractID: id('C'), Balance: 100 }),
     ],

@@ -116,6 +116,12 @@ class PintheonMachine(object):
     # What an account must hold before the node does anything on the network.
     XLM_REQUIRED_START_BALANCE = 10
 
+    # Not part of this release. Both stay in the code, switched off, until a
+    # later release turns them on: nothing is read from or sent to the OPUS
+    # token or the pinning service, and neither is shown to the owner.
+    OPUS_ENABLED = False
+    PINNING_ENABLED = False
+
     def __init__(self, static_path, db_path, ipfs_daemon='http://127.0.0.1:5001', toml_gen = None, testnet = False, debug = False, fake_ipfs=True, toml_path=None):
         self.config = configparser.ConfigParser()
         self.config_path = Path(db_path).parent / 'pintheon.ini'
@@ -234,14 +240,16 @@ class PintheonMachine(object):
             raise RuntimeError("Failed to load contract IDs from registry — cannot start without them")
         self.COLLECTIVE_ID = registry['hvym_collective']
         self.OPUS_ID = registry['opus_token']
-        self.PINNING_ID = registry['hvym_pin_service']
+        # The pinning service may be absent from the registry: it is then
+        # simply not available, whatever PINNING_ENABLED says.
+        self.PINNING_ID = registry.get('hvym_pin_service')
 
         self.stellar_account = None
         self.stellar_keypair = None
         self.stellar_25519_keypair = None
         self.hvym_collective = Collective(self.COLLECTIVE_ID, self.soroban_rpc_url, self.NETWORK_PASSPHRASE)
         self.opus = Opus(self.OPUS_ID, self.soroban_rpc_url, self.NETWORK_PASSPHRASE)
-        self.pin_service = PinService(self.PINNING_ID, self.soroban_rpc_url, self.NETWORK_PASSPHRASE)
+        self.pin_service = PinService(self.PINNING_ID, self.soroban_rpc_url, self.NETWORK_PASSPHRASE) if self.PINNING_ID else None
         self.stellar_logo_img = None
         self.stellar_wallet_qr = None
         self.stellar_logo_light = None
@@ -441,6 +449,14 @@ class PintheonMachine(object):
         self.refresh_balances()
         return warning
 
+    @property
+    def opus_available(self):
+        return bool(self.OPUS_ENABLED)
+
+    @property
+    def pinning_available(self):
+        return bool(self.PINNING_ENABLED) and getattr(self, 'pin_service', None) is not None
+
     def refresh_balances(self):
         """Bring the stored balances up to date. The network being out of
         reach must not stop the owner from using the node."""
@@ -448,7 +464,7 @@ class PintheonMachine(object):
             self.update_xlm_balance()
         except Exception as e:
             print(f'XLM balance refresh failed: {e}')
-        if self.network_features == 'on':
+        if self.network_features == 'on' and self.opus_available:
             try:
                 self.update_opus_balance()
             except Exception as e:
@@ -1130,7 +1146,8 @@ class PintheonMachine(object):
 
         # Bookkeeping must not turn a confirmed deployment into a reported failure.
         try:
-            self.update_opus_balance()
+            if self.opus_available:
+                self.update_opus_balance()
             self.add_file_token_to_toml(name, ipfs_hash)
         except Exception as e:
             print(f'Post-deploy bookkeeping failed: {e}')
@@ -1333,6 +1350,8 @@ class PintheonMachine(object):
         return file_data
 
     def refresh_all_pin_statuses(self):
+        if not self.pinning_available:
+            return
         self._open_db()
         file = Query()
         pinned_files = self.file_book.search((file.Pinned == True) & (file.PinSlotId != None))
@@ -1454,7 +1473,7 @@ class PintheonMachine(object):
     
     def _initialize_token_book_data(self, read_balances=True):
         xlm_balance = self.stellar_xlm_balance() if read_balances else 0
-        opus_balance = self.opus_balance() if read_balances else 0
+        opus_balance = self.opus_balance() if read_balances and self.opus_available else 0
 
         xlm_data = {'Name': 'xlm', 'TokenId': self.XLM_ID, 'Balance': xlm_balance, 'Logo': self.stellar_logo}
         opus_data = {'Name': 'opus', 'TokenId': self.OPUS_ID, 'Balance': opus_balance, 'Logo': self.opus_logo}
@@ -1463,6 +1482,12 @@ class PintheonMachine(object):
         self.token_book.insert(opus_data)
         self.db.close()
     
+    def _shown_tokens(self, tokens):
+        """The balances the owner is shown: OPUS only while it is in use."""
+        if self.opus_available:
+            return tokens
+        return [t for t in tokens if t.get('TokenId') != self.OPUS_ID and t.get('Name') != 'opus']
+
     def _update_token_book_balance(self, token_id, balance):
         self._open_db()
         token = Query()
@@ -2801,6 +2826,8 @@ class PintheonMachine(object):
         result = {'name': self.node_name, 'descriptor':self.node_descriptor, 'address': address, '25519_pub': key_25519, 'logo': self.logo_url, 'host': host, 'gateway': gateway, 'customization': None, 'token_info': None, 'stats': None, 'repo': None, 'nonce': self.auth_nonce, 'stats':None, 'file_list':None, 'peer_id': None, 'expires': str(self.session_ends), 'authorized': True, 'transaction_data': None, 'version': os.environ.get('PINTHEON_VERSION') or 'unknown'}
         result['network_features'] = self.network_features
         result['xlm_required'] = self.XLM_REQUIRED_START_BALANCE
+        result['pinning_available'] = self.pinning_available
+        result['opus_available'] = self.opus_available
         # Refresh pin statuses from on-chain state before reading files
         try:
             self.refresh_all_pin_statuses()
@@ -2816,7 +2843,7 @@ class PintheonMachine(object):
             token_info = self.token_book.all()
             self.db.close()
             result['customization'] = customization[0]
-            result['token_info'] = token_info
+            result['token_info'] = self._shown_tokens(token_info)
             result['repo'] = repo
             result['file_list'] = files_list
             result['peer_id'] = 'FAKE-PEER-ID'
@@ -2851,7 +2878,7 @@ class PintheonMachine(object):
                 result['customization'] = customization[0]
 
             if token_info != None:
-                result['token_info'] = token_info
+                result['token_info'] = self._shown_tokens(token_info)
 
             if files_list != None:
                 result['file_list'] = files_list

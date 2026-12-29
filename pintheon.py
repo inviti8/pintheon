@@ -203,6 +203,16 @@ def require_network_features(f):
         return f(*args, **kwargs)
     return decorated_function
 
+def require_pinning(f):
+    """The pinning service is not part of this release, and may not be
+    registered on the network at all."""
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if not PINTHEON.pinning_available:
+            return jsonify({'error': 'The pinning service is not available in this release.', 'code': 'pinning_off', 'success': False}), 409
+        return f(*args, **kwargs)
+    return decorated_function
+
 def require_local_access(f):
     """Refuse a request that did not come by one of this machine's own names."""
     @wraps(f)
@@ -1173,6 +1183,8 @@ def send_token():
         return jsonify({'error': 'Amount must be a whole number', 'success': False}), 400
     if amount <= 0:
         return jsonify({'error': 'Amount must be greater than zero', 'success': False}), 400
+    if request.form['token_id'] == PINTHEON.OPUS_ID and not PINTHEON.opus_available:
+        return jsonify({'error': 'OPUS is not available in this release.', 'code': 'opus_off', 'success': False}), 409
     result = PINTHEON.token_send(request.form['token_id'], request.form['to_address'], amount)
     return _transaction_response(result, 'Token send failed')
 
@@ -2286,6 +2298,7 @@ def api_upload_homepage():
 @require_session_state(state='idle', active=True)
 @require_token_verification('client_pub', 'token', source='form')
 @require_network_features
+@require_pinning
 def create_pin():
     try:
         offer_price = int(request.form['offer_price'])
@@ -2301,6 +2314,7 @@ def create_pin():
 @require_session_state(state='idle', active=True)
 @require_token_verification('client_pub', 'token', source='form')
 @require_network_features
+@require_pinning
 def cancel_pin():
     result = PINTHEON.cancel_pin_request(request.form['cid'])
     return _transaction_response(result, 'Pin cancellation failed')
@@ -2310,6 +2324,7 @@ def cancel_pin():
 @require_fields(['token', 'client_pub', 'cid'], source='form')
 @require_session_state(state='idle', active=True)
 @require_token_verification('client_pub', 'token', source='form')
+@require_pinning
 def refresh_pin_status():
     cid = request.form['cid']
     file_data = PINTHEON.refresh_pin_status(cid)
@@ -2319,6 +2334,7 @@ def refresh_pin_status():
 
 @app.route('/pin_service_info', methods=['GET'])
 @require_local_access
+@require_pinning
 def pin_service_info():
     info = PINTHEON.get_pin_service_info()
     return jsonify(info)

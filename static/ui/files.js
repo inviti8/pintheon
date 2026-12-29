@@ -131,7 +131,7 @@ export const Files = ({ dash, refresh }) => {
                                 <td>
                                     <a href=${fileUrl(dash, file)} target="_blank" rel="noopener noreferrer">${file.Name}</a>
                                     ${file.Encrypted && file.Encrypted !== 'false' ? html` <span class="badge">encrypted</span>` : null}
-                                    ${file.Pinned ? html` <span class="badge">pinned</span>` : null}
+                                    ${file.Pinned && dash.pinning_available ? html` <span class="badge">pinned</span>` : null}
                                 </td>
                                 <td>${formatSize(file.Size)}</td>
                                 <td>${file.Directory && file.Directory !== '/' ? String(file.Directory).replace(/^\//, '') : ''}</td>

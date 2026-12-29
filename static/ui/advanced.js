@@ -176,7 +176,7 @@ const CancelPinDialog = ({ file, update, onClose }) => {
 
 const DIALOGS = { send: SendDialog, tokenize: TokenizeDialog, sendFileToken: SendFileTokenDialog, publish: PublishDialog, pin: PinDialog, cancelPin: CancelPinDialog };
 
-const FileRow = ({ file, open }) => html`
+const FileRow = ({ file, open, pinning }) => html`
     <tr>
         <td>${file.Name}</td>
         <td>
@@ -184,17 +184,17 @@ const FileRow = ({ file, open }) => html`
                 ? html`<span>${file.Balance} held</span>`
                 : html`<span class="muted">${file.MintPending ? 'Not finished' : 'None'}</span>`}
         </td>
-        <td>
+        ${pinning ? html`<td>
             ${file.Pinned
                 ? html`<span>${Number(file.PinQty) - Number(file.PinsRemaining)} of ${file.PinQty} copies made</span>`
                 : html`<span class="muted">Not requested</span>`}
-        </td>
+        </td>` : null}
         <td class="row-actions">
             ${tokenized(file)
                 ? html`<${Button} kind="quiet" disabled=${!(Number(file.Balance) > 0)} onClick=${() => open('sendFileToken', { file })}>Send tokens<//>`
                 : html`<${Button} kind="quiet" onClick=${() => open('tokenize', { file })}>${file.MintPending ? 'Finish token' : 'Create token'}<//>`}
             <${Button} kind="quiet" onClick=${() => open('publish', { file })}>Announce<//>
-            ${file.Pinned
+            ${!pinning ? null : file.Pinned
                 ? html`<${Button} kind="quiet-danger" onClick=${() => open('cancelPin', { file })}>Cancel request<//>`
                 : html`<${Button} kind="quiet" onClick=${() => open('pin', { file })}>Request copies<//>`}
         </td>
@@ -219,7 +219,7 @@ const Activate = ({ dash, update }) => {
     return html`
         <h2>Network features are off</h2>
         <p>Your node does not need them: files, your homepage, databases and apps all work as they are.</p>
-        <p class="muted">Turning them on lets the node create tokens for files, announce files publicly, and pay other nodes to keep copies. To turn them on:</p>
+        <p class="muted">Turning them on lets the node create tokens for files${dash.pinning_available ? ', announce files publicly, and pay other nodes to keep copies' : ' and announce files publicly'}. To turn them on:</p>
         <ol>
             <li>Send at least ${needed} XLM to the wallet address above. The balance here updates within a minute of it arriving.</li>
             <li>Press the button below. The node joins the Heavymeta collective and creates its own record on the Stellar network, paid from the wallet. Both are public and cannot be undone.</li>
@@ -236,6 +236,7 @@ export const Advanced = ({ dash, update }) => {
     const files = (dash.file_list || []).filter((file) => file.Type !== 'directory');
     const ActiveDialog = dialog ? DIALOGS[dialog.type] : null;
     const off = dash.network_features === 'off';
+    const pinning = Boolean(dash.pinning_available);
 
     return html`
         <section>
@@ -275,13 +276,13 @@ export const Advanced = ({ dash, update }) => {
 
             ${off ? html`<${Activate} dash=${dash} update=${update} />` : html`
             <h2>Files on the network</h2>
-            <p class="muted">Create a token for a file, announce it publicly, or pay other nodes to keep copies of it.</p>`}
+            <p class="muted">${pinning ? 'Create a token for a file, announce it publicly, or pay other nodes to keep copies of it.' : 'Create a token for a file, or announce it publicly.'}</p>`}
             ${off ? null : files.length === 0
                 ? html`<p class="empty">Upload a file first.</p>`
                 : html`
                 <table class="table">
-                    <thead><tr><th>File</th><th>Token</th><th>Copies</th><th></th></tr></thead>
-                    <tbody>${files.map((file) => html`<${FileRow} key=${file.CID} file=${file} open=${open} />`)}</tbody>
+                    <thead><tr><th>File</th><th>Token</th>${pinning ? html`<th>Copies</th>` : null}<th></th></tr></thead>
+                    <tbody>${files.map((file) => html`<${FileRow} key=${file.CID} file=${file} open=${open} pinning=${pinning} />`)}</tbody>
                 </table>`}
 
             ${ActiveDialog ? html`<${ActiveDialog} ...${dialog.props} update=${update} onClose=${() => setDialog(null)} />` : null}

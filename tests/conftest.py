@@ -51,6 +51,11 @@ def _reset(machine):
     machine.stellar_account = None
     machine.node_contract = 'CNODE'
     machine._defer_network = False
+    # Switched off in the release; on here so the code behind them stays tested.
+    machine.OPUS_ENABLED = True
+    machine.PINNING_ENABLED = True
+    machine.pin_service = object()
+    machine.OPUS_ID = 'COPUS'
 
 
 def _build_machine():

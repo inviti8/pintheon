@@ -118,6 +118,10 @@ A launch token is optional. Leave it out and the node makes its own Stellar acco
 
 Turning them on (`POST /activate_network`) needs the account to hold at least 10 XLM. It then runs the steps setup left out: join the collective unless the account is already a member, deploy the node token, record the public address. Each step can be retried. Where the funds or the membership came from does not matter to the node. Dashboard data carries `network_features` (`on` or `off`) and `xlm_required`.
 
+### Switched off in this release
+
+OPUS and the pinning service are not part of this release. Their code stays, behind two class attributes of `PintheonMachine`: `OPUS_ENABLED` and `PINNING_ENABLED`, both `False`. While off, the OPUS balance is neither read nor shown and `/send_token` refuses the OPUS token (409, `code: opus_off`); `/create_pin`, `/cancel_pin`, `/refresh_pin_status` and `/pin_service_info` answer 409 with `code: pinning_off`, and the Advanced screen has no pinning column. The pinning service may also be missing from the on-chain registry: the node starts without it, and pinning is then unavailable whatever the attribute says. Dashboard data carries `opus_available` and `pinning_available`.
+
 Note that `--debug` skips those two on-chain steps during setup and records a fixed contract id instead; leave it off to exercise them.
 
 ### Routes that need IPFS data but not a daemon
