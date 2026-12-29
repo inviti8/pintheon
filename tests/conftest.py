@@ -49,6 +49,8 @@ def _reset(machine):
     machine.active_page = 'authorize'
     machine.stellar_keypair = object()
     machine.stellar_account = None
+    machine.node_contract = 'CNODE'
+    machine._defer_network = False
 
 
 def _build_machine():

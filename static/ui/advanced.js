@@ -200,17 +200,50 @@ const FileRow = ({ file, open }) => html`
         </td>
     </tr>`;
 
+// Shown in place of the network actions on a node that was set up without a
+// launch token, until its owner funds the account and turns them on.
+const Activate = ({ dash, update }) => {
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState(null);
+    const needed = dash.xlm_required || 10;
+    const turnOn = async () => {
+        setBusy(true);
+        setError(null);
+        try {
+            update(await session.call('/activate_network'));
+        } catch (e) {
+            setError(e.message);
+        }
+        setBusy(false);
+    };
+    return html`
+        <h2>Network features are off</h2>
+        <p>Your node does not need them: files, your homepage, databases and apps all work as they are.</p>
+        <p class="muted">Turning them on lets the node create tokens for files, announce files publicly, and pay other nodes to keep copies. To turn them on:</p>
+        <ol>
+            <li>Send at least ${needed} XLM to the wallet address above. The balance here updates within a minute of it arriving.</li>
+            <li>Press the button below. The node joins the Heavymeta collective and creates its own record on the Stellar network, paid from the wallet. Both are public and cannot be undone.</li>
+        </ol>
+        ${busy ? html`<p class="muted">Waiting for the network to confirm. This can take a few minutes.</p>` : null}
+        <${Notice}>${error}<//>
+        <${Button} busy=${busy} onClick=${turnOn}>Turn on network features<//>`;
+};
+
 export const Advanced = ({ dash, update }) => {
     const [dialog, setDialog] = useState(null);
     const open = (type, props) => setDialog({ type, props });
     const tokens = dash.token_info || [];
     const files = (dash.file_list || []).filter((file) => file.Type !== 'directory');
     const ActiveDialog = dialog ? DIALOGS[dialog.type] : null;
+    const off = dash.network_features === 'off';
 
     return html`
         <section>
             <header class="section-head"><h1>Advanced</h1></header>
-            <p class="muted">Your node has a wallet on the Stellar network. Everything on this page is paid from it, is public, and cannot be undone.</p>
+            ${off
+                ? html`<p class="muted">Your node has a wallet address for the Stellar network. It is empty and unused until you turn network features on.</p>`
+                : html`<p class="muted">Your node has a wallet on the Stellar network. Everything on this page is paid from it, is public, and cannot be undone.</p>`}
+            ${dash.warning ? html`<${Notice} kind="warning">${dash.warning}<//>` : null}
 
             <h2>Wallet</h2>
             <dl class="details">
@@ -240,9 +273,10 @@ export const Advanced = ({ dash, update }) => {
                     </tbody>
                 </table>`}
 
+            ${off ? html`<${Activate} dash=${dash} update=${update} />` : html`
             <h2>Files on the network</h2>
-            <p class="muted">Create a token for a file, announce it publicly, or pay other nodes to keep copies of it.</p>
-            ${files.length === 0
+            <p class="muted">Create a token for a file, announce it publicly, or pay other nodes to keep copies of it.</p>`}
+            ${off ? null : files.length === 0
                 ? html`<p class="empty">Upload a file first.</p>`
                 : html`
                 <table class="table">

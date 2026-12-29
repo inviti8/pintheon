@@ -110,7 +110,13 @@ uv run python dev/launch_token.py                  # prints a launch token and k
 uv run python pintheon.py --fake-ipfs              # or without --fake-ipfs against a running Kubo
 ```
 
-Open `/admin`, paste the token and key, and go through setup. This joins the testnet collective and deploys the node token for real. Set `PINTHEON_DATA_DIR` to a scratch directory to keep the test node apart from any other.
+Open `/admin`, open **I have a launch token**, paste the token and key, and go through setup. This joins the testnet collective and deploys the node token for real. Set `PINTHEON_DATA_DIR` to a scratch directory to keep the test node apart from any other.
+
+### Setup without a launch token
+
+A launch token is optional. Leave it out and the node makes its own Stellar account, seals the secret like any other, and contacts nothing during setup. Network features start off: files, the gateway, the homepage, keys and databases work; the routes that spend from the account (`/tokenize_file`, `/send_file_token`, `/publish_file`, `/create_pin`, `/cancel_pin`) answer 409 with `code: network_off`, and the Advanced screen shows how to turn them on.
+
+Turning them on (`POST /activate_network`) needs the account to hold at least 10 XLM. It then runs the steps setup left out: join the collective unless the account is already a member, deploy the node token, record the public address. Each step can be retried. Where the funds or the membership came from does not matter to the node. Dashboard data carries `network_features` (`on` or `off`) and `xlm_required`.
 
 Note that `--debug` skips those two on-chain steps during setup and records a fixed contract id instead; leave it off to exercise them.
 

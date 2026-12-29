@@ -42,6 +42,7 @@ from PIL import Image, ImageDraw
 import toml
 from stellar_sdk import Asset, Keypair, Network, Server, SorobanServer, TransactionBuilder, soroban_rpc, scval
 from stellar_sdk import xdr as stellar_xdr
+from stellar_sdk.exceptions import NotFoundError
 from .hvym_collective_bindings import Client as Collective
 from .opus_bindings import Client as Opus
 from .ipfs_token_bindings import Client as IPFS_Token
@@ -111,6 +112,9 @@ class NodeSetupError(Exception):
 class PintheonMachine(object):
 
     states = ['spawned', 'initialized', 'establishing', 'idle', 'handling_file', 'redeeming']
+
+    # What an account must hold before the node does anything on the network.
+    XLM_REQUIRED_START_BALANCE = 10
 
     def __init__(self, static_path, db_path, ipfs_daemon='http://127.0.0.1:5001', toml_gen = None, testnet = False, debug = False, fake_ipfs=True, toml_path=None):
         self.config = configparser.ConfigParser()
@@ -260,6 +264,9 @@ class PintheonMachine(object):
         self._client_session_pub = None
         self._client_generator_pub = None
         self._seed = None
+        # True while a node is being set up on an account it generated itself:
+        # nothing is done on the network until the owner turns that on.
+        self._defer_network = False
         # Key that opens the sealed secrets (Stellar secret, node key). It is
         # derived from the owner's keystore, never written to disk, and only
         # held in memory once the owner has logged in.
@@ -368,6 +375,85 @@ class PintheonMachine(object):
     def set_seed(self, seed):
         self._seed = seed
 
+    @property
+    def network_features(self):
+        """'on' once the node has its record on the network, 'off' before.
+        A node set up without a launch token starts 'off' and stays fully
+        usable: only what is paid from its account needs this."""
+        return 'on' if getattr(self, 'node_contract', None) else 'off'
+
+    def _join_network(self, name, descriptor):
+        """Join the collective and deploy the node's token. Each step is
+        checked, and skipped if an earlier attempt (or someone enrolling the
+        account from outside) already completed it, so a failure can simply
+        be retried."""
+        try:
+            already_member = self.is_member()
+        except Exception as e:
+            raise NodeSetupError(f'Could not check collective membership: {e}')
+        if not already_member:
+            joined = self.join_collective()
+            if not joined['success']:
+                raise NodeSetupError(f"Could not join the collective: {joined['error']}")
+        self._update_token_book_balance(self.XLM_ID, self.stellar_xlm_balance())
+        if not isinstance(self.node_contract, str) or not self.node_contract:
+            # An earlier attempt may have timed out and landed since.
+            self.reconcile_pending_transactions()
+        if not isinstance(self.node_contract, str) or not self.node_contract:
+            waiting = self.pending_transaction('node_token_deploy')
+            if waiting:
+                raise NodeSetupError(self._pending_notice(waiting, 'The node token deployment'))
+            deployed = self.deploy_node_token(name, descriptor)
+            if not deployed['success']:
+                raise NodeSetupError(f"Could not deploy the node token: {deployed['error']}")
+            self.node_contract = deployed['address']
+
+    def activate_network(self):
+        """Turn network features on for a node that was set up without them.
+        Where the account's funds and membership come from is not this
+        method's business: it only checks that they are there, then does the
+        steps setup left out. Returns a warning to show, or None."""
+        if self.network_features == 'on':
+            return None
+        try:
+            balance = self.stellar_xlm_balance()
+        except Exception as e:
+            raise NodeSetupError(f'Could not reach the Stellar network: {e}')
+        if balance < self.XLM_REQUIRED_START_BALANCE:
+            raise NodeSetupError(
+                f"The node's account holds {balance} XLM. It needs at least "
+                f"{self.XLM_REQUIRED_START_BALANCE} XLM before network features can be turned on.")
+
+        self._join_network(self.node_name, self.node_descriptor)
+        self._defer_network = False
+        self._update_node_data(self.logo_url, self.node_name, self.node_descriptor, self.node_contract)
+
+        # From here on the node is active; what follows can be redone later.
+        warning = None
+        if self.url_host:
+            recorded = self.stellar_set_home_domain(self.url_host)
+            if not recorded.get('success'):
+                warning = 'Network features are on, but the public address could not be recorded on the network. Save it again under Settings.'
+        try:
+            self.stellar_toml = self.load_stellar_toml()
+        except Exception as e:
+            print(f'Could not refresh stellar.toml: {e}')
+        self.refresh_balances()
+        return warning
+
+    def refresh_balances(self):
+        """Bring the stored balances up to date. The network being out of
+        reach must not stop the owner from using the node."""
+        try:
+            self.update_xlm_balance()
+        except Exception as e:
+            print(f'XLM balance refresh failed: {e}')
+        if self.network_features == 'on':
+            try:
+                self.update_opus_balance()
+            except Exception as e:
+                print(f'OPUS balance refresh failed: {e}')
+
     def set_node_data(self, name, descriptor, metadata, host):
         self.node_name = name
         self.node_descriptor = descriptor
@@ -380,33 +466,16 @@ class PintheonMachine(object):
         if not self.url_host and self.FAKE_IPFS:
             self.url_host = FAKE_IPFS_HOST
 
-        if self.DEBUG:
+        if self.DEBUG and not self.url_host:
+            self.url_host = DEBUG_URL_HOST
+
+        if getattr(self, '_defer_network', False):
+            # Set up without a launch token: the network waits for the owner.
+            pass
+        elif self.DEBUG:
             self.node_contract = DEBUG_NODE_CONTRACT
-            if not self.url_host:
-                self.url_host = DEBUG_URL_HOST
         else:
-            # Each step is checked, and skipped if an earlier attempt already
-            # completed it, so a failed establish can simply be retried.
-            try:
-                already_member = self.is_member()
-            except Exception as e:
-                raise NodeSetupError(f'Could not check collective membership: {e}')
-            if not already_member:
-                joined = self.join_collective()
-                if not joined['success']:
-                    raise NodeSetupError(f"Could not join the collective: {joined['error']}")
-            self._update_token_book_balance(self.XLM_ID, self.stellar_xlm_balance())
-            if not isinstance(self.node_contract, str) or not self.node_contract:
-                # An earlier attempt may have timed out and landed since.
-                self.reconcile_pending_transactions()
-            if not isinstance(self.node_contract, str) or not self.node_contract:
-                waiting = self.pending_transaction('node_token_deploy')
-                if waiting:
-                    raise NodeSetupError(self._pending_notice(waiting, 'The node token deployment'))
-                deployed = self.deploy_node_token(name, descriptor)
-                if not deployed['success']:
-                    raise NodeSetupError(f"Could not deploy the node token: {deployed['error']}")
-                self.node_contract = deployed['address']
+            self._join_network(name, descriptor)
 
         self._derive_gateway_host()
 
@@ -633,8 +702,7 @@ class PintheonMachine(object):
         if self.stellar_keypair == None:
              self._load_stellar_keypair()
 
-        self.update_xlm_balance()
-        self.update_opus_balance()
+        self.refresh_balances()
         self.auth_nonce = str(uuid.uuid4())
         self.auth_token = self._create_auth_token()
         self.logged_in = True
@@ -1384,9 +1452,9 @@ class PintheonMachine(object):
             print(f'Error in _token_symbol tx: {e}')
             return None
     
-    def _initialize_token_book_data(self):
-        xlm_balance = self.stellar_xlm_balance()
-        opus_balance = self.opus_balance()
+    def _initialize_token_book_data(self, read_balances=True):
+        xlm_balance = self.stellar_xlm_balance() if read_balances else 0
+        opus_balance = self.opus_balance() if read_balances else 0
 
         xlm_data = {'Name': 'xlm', 'TokenId': self.XLM_ID, 'Balance': xlm_balance, 'Logo': self.stellar_logo}
         opus_data = {'Name': 'opus', 'TokenId': self.OPUS_ID, 'Balance': opus_balance, 'Logo': self.opus_logo}
@@ -1537,7 +1605,7 @@ class PintheonMachine(object):
 
         self.auth_token  = mac.serialize()
 
-    def _create_stellar_keypair_from_seed(self, seed):
+    def _create_stellar_keypair_from_seed(self, seed, look_up=True):
          print('create stellar keypair')
          self.stellar_keypair = Keypair.from_secret(seed)
          self.stellar_25519_keypair = Stellar25519KeyPair(self.stellar_keypair)
@@ -1548,6 +1616,11 @@ class PintheonMachine(object):
          self.stellar_book.truncate()
          self.stellar_book.insert(keypair)
          self.db.close()
+
+         if not look_up:
+            # An account the node has just made up is not on the network yet.
+            self.stellar_account = None
+            return
 
          try:
             self.stellar_account = self.stellar_server.accounts().account_id(self.stellar_keypair.public_key).call()
@@ -1609,7 +1682,12 @@ class PintheonMachine(object):
 
     def stellar_xlm_balance(self):
         xlm_balance = 0
-        self.stellar_account = self.stellar_server.accounts().account_id(self.stellar_keypair.public_key).call()
+        try:
+            self.stellar_account = self.stellar_server.accounts().account_id(self.stellar_keypair.public_key).call()
+        except NotFoundError:
+            # An account that has never been funded does not exist on the network.
+            self.stellar_account = None
+            return 0
         for balance in self.stellar_account['balances']:
             if balance['asset_type'] == 'native':
                 xlm_balance = balance['balance']
@@ -1667,12 +1745,17 @@ class PintheonMachine(object):
     def create_new_node(self):
         print('creating new node...')
         self._open_vault_with_node_key()
-        self._create_stellar_keypair_from_seed(self._seed)
+        # Without a launch token the node makes its own account. It holds
+        # nothing yet, so nothing is asked of the network until the owner
+        # funds it and turns network features on.
+        self._defer_network = self._seed is None
+        seed = Keypair.random().secret if self._defer_network else self._seed
+        self._create_stellar_keypair_from_seed(seed, look_up=not self._defer_network)
 
-        if self.stellar_account != None and self.stellar_xlm_balance() >= self.XLM_REQUIRED_START_BALANCE:
+        if self._defer_network or (self.stellar_account != None and self.stellar_xlm_balance() >= self.XLM_REQUIRED_START_BALANCE):
             self._create_root_token()
             self._update_state_data()
-            self._initialize_token_book_data()
+            self._initialize_token_book_data(read_balances=not self._defer_network)
             self._update_customization()
             self.active_page = 'establish'
             self.logged_in = True
@@ -2716,6 +2799,8 @@ class PintheonMachine(object):
             key_25519 = self.stellar_25519_keypair.public_key()
 
         result = {'name': self.node_name, 'descriptor':self.node_descriptor, 'address': address, '25519_pub': key_25519, 'logo': self.logo_url, 'host': host, 'gateway': gateway, 'customization': None, 'token_info': None, 'stats': None, 'repo': None, 'nonce': self.auth_nonce, 'stats':None, 'file_list':None, 'peer_id': None, 'expires': str(self.session_ends), 'authorized': True, 'transaction_data': None, 'version': os.environ.get('PINTHEON_VERSION') or 'unknown'}
+        result['network_features'] = self.network_features
+        result['xlm_required'] = self.XLM_REQUIRED_START_BALANCE
         # Refresh pin statuses from on-chain state before reading files
         try:
             self.refresh_all_pin_statuses()

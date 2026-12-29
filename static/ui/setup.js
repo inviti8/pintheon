@@ -1,5 +1,7 @@
-// First run: turn a launch token into a node, and give the owner the keystore
-// file that is from then on the only way in.
+// First run: make the node, and give the owner the keystore file that is from
+// then on the only way in. A launch token is optional: it brings an account
+// that is already on the network; without one the node starts with network
+// features off.
 
 import { html, useState } from './vendor/preact-htm.js';
 import * as crypto from './crypto.js';
@@ -28,7 +30,7 @@ export const Interrupted = () => {
     return html`
         <main class="card narrow">
             <h1>Setup was interrupted</h1>
-            <p>This node was part-way through setup when the page was reloaded. Nothing was lost on the network, but setup has to start again from the launch token.</p>
+            <p>This node was part-way through setup when the page was reloaded. Nothing was lost, but setup has to start again.</p>
             <${Notice}>${error}<//>
             <${Button} busy=${busy} onClick=${restart}>Start again<//>
         </main>`;
@@ -63,11 +65,11 @@ export const Setup = () => {
     const createNode = guarded(async () => {
         const keys = generator || await crypto.generateKeys();
         setGenerator(keys);
-        const created = await session.callJson('/new_node', {
-            launch_token: form.launchToken.trim(),
-            launch_key: form.launchKey.trim(),
-            generator_pub: await crypto.exportPublic(keys.publicKey),
-        });
+        const launch = { token: form.launchToken.trim(), key: form.launchKey.trim() };
+        if (Boolean(launch.token) !== Boolean(launch.key)) throw new Error('A launch token and its launch key go together. Fill in both, or neither.');
+        const body = { generator_pub: await crypto.exportPublic(keys.publicKey) };
+        if (launch.token) Object.assign(body, { launch_token: launch.token, launch_key: launch.key });
+        const created = await session.callJson('/new_node', body);
         setNode(created);
         setStep('keystore');
     });
@@ -107,14 +109,18 @@ export const Setup = () => {
             <main class="card narrow">
                 <img class="brand" src=${session.boot.logo} alt="" />
                 <h1>Set up your node</h1>
-                <p>Paste the launch token from your Heavymeta account and the launch key that was emailed to you.</p>
+                <p>Your node runs on this computer. It needs no account anywhere to hold your files, serve your website and keep your databases.</p>
                 <form onSubmit=${createNode}>
-                    <${Field} label="Launch token">
-                        <textarea rows="4" required value=${form.launchToken} onInput=${set('launchToken')} autocomplete="off" spellcheck=${false}></textarea>
-                    <//>
-                    <${Field} label="Launch key">
-                        <input type="password" required value=${form.launchKey} onInput=${set('launchKey')} autocomplete="off" />
-                    <//>
+                    <details class="terms">
+                        <summary>I have a launch token</summary>
+                        <p>Members of the Heavymeta collective can start with their member account. Paste the launch token from your Heavymeta account and the launch key that was emailed to you. Leave both empty otherwise.</p>
+                        <${Field} label="Launch token">
+                            <textarea rows="4" value=${form.launchToken} onInput=${set('launchToken')} autocomplete="off" spellcheck=${false}></textarea>
+                        <//>
+                        <${Field} label="Launch key">
+                            <input type="password" value=${form.launchKey} onInput=${set('launchKey')} autocomplete="off" />
+                        <//>
+                    </details>
                     <details class="terms">
                         <summary>Terms</summary>
                         <p>${TERMS}</p>

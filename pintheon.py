@@ -193,6 +193,16 @@ def _admin_host_refused():
     return any(name not in ADMIN_HOSTS for name in names)
 
 
+def require_network_features(f):
+    """For what is paid from the node's account on the network. A node set up
+    without a launch token has that turned off until its owner turns it on."""
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if PINTHEON.network_features != 'on':
+            return jsonify({'error': 'Network features are off for this node. Turn them on under Advanced.', 'code': 'network_off', 'success': False}), 409
+        return f(*args, **kwargs)
+    return decorated_function
+
 def require_local_access(f):
     """Refuse a request that did not come by one of this machine's own names."""
     @wraps(f)
@@ -737,26 +747,34 @@ def reset_init():
 
 @app.route('/new_node', methods=['POST'])
 @require_local_access
-@require_fields(['token', 'client_pub', 'launch_key', 'launch_token', 'generator_pub'], source='json')
+@require_fields(['token', 'client_pub', 'generator_pub'], source='json')
 @require_session_state(state='initialized', active=False)
 @require_token_verification('client_pub', 'token', source='json')
 def new_node():
     data = request.get_json()
+    launch_key, launch_token = data.get('launch_key'), data.get('launch_token')
 
-    verifier = PINTHEON.launch_token_verifier(data['launch_key'], data['launch_token'])
+    # A launch token brings an account that is already funded and enrolled.
+    # Without one the node makes its own account and starts with network
+    # features off.
+    seed = None
+    if launch_key or launch_token:
+        if not (isinstance(launch_key, str) and isinstance(launch_token, str) and launch_key and launch_token):
+            return jsonify({'error': 'A launch token needs its launch key, and a launch key its token'}), 400
+        verifier = PINTHEON.launch_token_verifier(launch_key, launch_token)
+        if verifier.valid() != True:
+            return jsonify({'error': 'Launch Token Invalid'}), 400
+        seed = verifier.secret().strip()
 
-    if verifier.valid() == True:
-        PINTHEON.new_node()
-        PINTHEON.set_client_session_pub(data['client_pub'])
-        PINTHEON.set_seed(verifier.secret().strip())
-        PINTHEON.set_client_node_pub(data['generator_pub'])
-        established = PINTHEON.new()
-        if established:
-            return PINTHEON.establish_data(), 200
-        else:
-            return jsonify({'error': 'Insufficient Balance'}), 400
+    PINTHEON.new_node()
+    PINTHEON.set_client_session_pub(data['client_pub'])
+    PINTHEON.set_seed(seed)
+    PINTHEON.set_client_node_pub(data['generator_pub'])
+    established = PINTHEON.new()
+    if established:
+        return PINTHEON.establish_data(), 200
     else:
-        return jsonify({'error': 'Launch Token Invalid'}), 400
+        return jsonify({'error': 'Insufficient Balance'}), 400
 
 @app.route('/establish', methods=['POST'])
 @require_local_access
@@ -1038,7 +1056,8 @@ def update_gateway():
     host = request.form['gateway']
     previous_public_url = PINTHEON.public_url()
     PINTHEON.url_host = host
-    tx_result = PINTHEON.stellar_set_home_domain(host)
+    # Recording the address on the network needs the node's account there.
+    tx_result = PINTHEON.stellar_set_home_domain(host) if PINTHEON.network_features == 'on' else {'success': True, 'result': None}
     PINTHEON._derive_gateway_host()
     # The published description follows the node to its new address.
     PINTHEON.stellar_toml = PINTHEON.load_stellar_toml(stale_org_urls=[previous_public_url] if previous_public_url else [])
@@ -1080,6 +1099,7 @@ def remove_file():
 @require_fields(['token', 'client_pub', 'cid', 'allocation'], source='form')
 @require_session_state(state='idle', active=True)
 @require_token_verification('client_pub', 'token', source='form')
+@require_network_features
 def tokenize_file():
     cid = request.form['cid']
     try:
@@ -1129,6 +1149,7 @@ def tokenize_file():
 @require_fields(['token', 'client_pub', 'cid', 'amount', 'to_address'], source='form')
 @require_session_state(state='idle', active=True)
 @require_token_verification('client_pub', 'token', source='form')
+@require_network_features
 def send_file_token():
     file_data = PINTHEON.file_data_from_cid(request.form['cid'])
     try:
@@ -1160,6 +1181,7 @@ def send_token():
 @require_fields(['name', 'cid', 'client_pub', 'token', 'encrypted', 'receiver_pub'], source='form')
 @require_session_state(state='idle', active=True)
 @require_token_verification('client_pub', 'token', source='form')
+@require_network_features
 def publish_file():
     cid = request.form['cid']
     if request.form['encrypted'] == 'true':
@@ -1167,6 +1189,22 @@ def publish_file():
     else:
         result = PINTHEON.publish_file(cid)
     return _transaction_response(result, 'Publish failed')
+
+@app.route('/activate_network', methods=['POST'])
+@require_local_access
+@require_fields(['token', 'client_pub'], source='form')
+@require_session_state(state='idle', active=True)
+@require_token_verification('client_pub', 'token', source='form')
+def activate_network():
+    try:
+        warning = PINTHEON.activate_network()
+    except NodeSetupError as e:
+        # Nothing is lost: the owner can fix the cause and try again.
+        return jsonify({'error': str(e), 'success': False}), 400
+    data = PINTHEON.get_dashboard_data() or {}
+    if warning:
+        data['warning'] = warning
+    return data, 200
 
 @app.route('/add_to_namespace', methods=['POST'])
 @require_local_access
@@ -2247,6 +2285,7 @@ def api_upload_homepage():
 @require_fields(['token', 'client_pub', 'cid', 'filename', 'offer_price', 'pin_qty'], source='form')
 @require_session_state(state='idle', active=True)
 @require_token_verification('client_pub', 'token', source='form')
+@require_network_features
 def create_pin():
     try:
         offer_price = int(request.form['offer_price'])
@@ -2261,6 +2300,7 @@ def create_pin():
 @require_fields(['token', 'client_pub', 'cid'], source='form')
 @require_session_state(state='idle', active=True)
 @require_token_verification('client_pub', 'token', source='form')
+@require_network_features
 def cancel_pin():
     result = PINTHEON.cancel_pin_request(request.form['cid'])
     return _transaction_response(result, 'Pin cancellation failed')
@@ -2305,8 +2345,7 @@ def api_pinned_files():
 @require_session_state(state='idle', active=True)
 @require_token_verification('client_pub', 'token', source='form')
 def api_heartbeat():
-    PINTHEON.update_xlm_balance()
-    PINTHEON.update_opus_balance()
+    PINTHEON.refresh_balances()
     data = PINTHEON.get_dashboard_data()
     if data != None:
         return data, 200

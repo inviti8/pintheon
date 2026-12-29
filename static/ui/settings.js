@@ -58,7 +58,7 @@ const Address = ({ dash, update }) => {
     return html`
         <form class="panel" onSubmit=${save}>
             <h2>Public address</h2>
-            <p class="muted">The domain where this node's files are reached. Changing it is also recorded on the network, from the node's wallet.</p>
+            <p class="muted">The domain where this node's files are reached. ${dash.network_features === 'off' ? '' : "Changing it is also recorded on the network, from the node's wallet."}</p>
             <div class="inline">
                 <input type="text" required pattern="[A-Za-z0-9.\\-]+(:[0-9]+)?" title="A domain name, without https://" value=${host} onInput=${(e) => setHost(e.target.value)} aria-label="Public address" />
                 <${Button} type="submit" busy=${state.busy} disabled=${host.trim() === (dash.host || '')}>Save<//>
