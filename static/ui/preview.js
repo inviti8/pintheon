@@ -54,6 +54,11 @@ const ANSWERS = {
     '/new_node': () => ({ node_id: id('node-'), node_pub: 'sample' }),
     '/establish': () => ({}),
     '/end_session': () => { show('login'); return {}; },
+    '/admin/reset': (f) => {
+        if (f.name === undefined) return { name: state.name, address: state.address, balance: 42.5 };
+        show('setup');
+        return { success: true };
+    },
     '/reset_init': () => { show('setup'); return {}; },
 
     '/upload': (f) => {

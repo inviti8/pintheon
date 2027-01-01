@@ -2225,6 +2225,53 @@ class PintheonMachine(object):
         response = requests.post(url, params=params, timeout=IPFS_API_TIMEOUT)
         return response.status_code == 200
 
+    # Directories of nodes that were set aside; never listed as this node's own.
+    MFS_SET_ASIDE = '/.set-aside'
+
+    def _mfs_move(self, source, target):
+        response = self._ipfs_post(f'{self.ipfs_endpoint}/files/mv', params=[('arg', source), ('arg', target)])
+        return response is not None and response.status_code == 200
+
+    def set_mfs_aside(self, stamp):
+        """Move everything in MFS out of the way of a new node. All or
+        nothing: returns False, with MFS as it was, if any of it fails."""
+        if self.FAKE_IPFS:
+            return True
+        response = self._ipfs_post(f'{self.ipfs_endpoint}/files/ls', params={'arg': '/'})
+        if response is None or response.status_code != 200:
+            return False
+        names = [e['Name'] for e in response.json().get('Entries') or [] if '/' + e['Name'] != self.MFS_SET_ASIDE]
+        if not names:
+            return True
+        folder = f'{self.MFS_SET_ASIDE}/{stamp}'
+        made = self._ipfs_post(f'{self.ipfs_endpoint}/files/mkdir', params={'arg': folder, 'parents': 'true'})
+        if made is None or made.status_code != 200:
+            return False
+        moved = []
+        for name in names:
+            if not self._mfs_move('/' + name, f'{folder}/{name}'):
+                for done in moved:
+                    self._mfs_move(f'{folder}/{done}', '/' + done)
+                return False
+            moved.append(name)
+        return True
+
+    def account_summary(self):
+        """The node's address and XLM balance, which are public, for someone
+        who is not logged in. The balance is None if it cannot be read."""
+        record = self._stellar_record()
+        address = record.get('pub') if record else None
+        if not address:
+            return None, None
+        try:
+            account = self.stellar_server.accounts().account_id(address).call()
+        except NotFoundError:
+            return address, 0
+        except Exception as e:
+            print(f'Balance lookup failed: {e}')
+            return address, None
+        return address, next((float(b['balance']) for b in account['balances'] if b['asset_type'] == 'native'), 0)
+
     def list_mfs_directories(self, path='/'):
         """List directories in MFS at the given path."""
         url = f'{self.ipfs_endpoint}/files/ls'
@@ -2234,6 +2281,7 @@ class PintheonMachine(object):
             data = response.json()
             entries = data.get('Entries', []) or []
             dirs = [{'Name': e.get('Name'), 'Path': path.rstrip('/') + '/' + e.get('Name')} for e in entries if e.get('Type') == 1]
+            dirs = [d for d in dirs if d['Path'] != self.MFS_SET_ASIDE]
             return dirs
         return []
 

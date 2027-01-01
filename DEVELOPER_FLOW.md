@@ -120,6 +120,12 @@ A launch token is optional. Leave it out and the node makes its own Stellar acco
 
 Turning them on (`POST /activate_network`) needs the account to hold at least 10 XLM. It then runs the steps setup left out: join the collective unless the account is already a member, deploy the node token, record the public address. Each step can be retried. Where the funds or the membership came from does not matter to the node. Dashboard data carries `network_features` (`on` or `off`) and `xlm_required`.
 
+### Starting again after losing the keystore
+
+"Lost your keystore?" on the login page calls `/admin/reset`. It needs no login, because there is none to be had: the request must come by one of this machine's own names, carry a token made from the login page, and give the node's name. It is refused while someone is logged in. The records (`db/`, `databases/`, `custom_homepage/`, `well-known/`) move to `set-aside/<date-time>/` in the data directory, with a `README.txt` saying how to put them back, and a new empty node starts in the same process. If any step fails the old node is left as it was; it needs the network, like any start.
+
+Files stay in IPFS and keep their addresses. The old node's directories move to `/.set-aside/<date-time>` in MFS, which is never listed.
+
 ### Switched off in this release
 
 OPUS and the pinning service are not part of this release. Their code stays, behind two class attributes of `PintheonMachine`: `OPUS_ENABLED` and `PINNING_ENABLED`, both `False`. While off, the OPUS balance is neither read nor shown and `/send_token` refuses the OPUS token (409, `code: opus_off`); `/create_pin`, `/cancel_pin`, `/refresh_pin_status` and `/pin_service_info` answer 409 with `code: pinning_off`, and the Advanced screen has no pinning column. The pinning service may also be missing from the on-chain registry: the node starts without it, and pinning is then unavailable whatever the attribute says. Dashboard data carries `opus_available` and `pinning_available`.

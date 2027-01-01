@@ -129,6 +129,10 @@ input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-
 .button-quiet { background: transparent; color: var(--text); border-color: var(--line); }
 .button-quiet-danger { background: transparent; color: var(--danger); border-color: var(--line); }
 
+.text-button { margin-top: 1rem; padding: 0; border: 0; background: none; color: var(--muted); font: inherit; font-size: 0.875rem; text-decoration: underline; cursor: pointer; }
+.text-button:hover { color: var(--text); }
+code.address { word-break: break-all; }
+
 .spinner {
     width: 0.9em;
     height: 0.9em;

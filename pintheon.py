@@ -15,6 +15,7 @@ from pymacaroons import Macaroon, Verifier, MACAROON_V1, MACAROON_V2
 from functools import wraps
 import mimetypes
 import shutil
+import threading
 import toml
 from flask_limiter import Limiter
 import sqlite3
@@ -27,6 +28,7 @@ from urllib.parse import urlparse
 import json
 import re
 from nodedata import DataStore, DataError
+from nodedata.set_aside import SetAside
 from nodedata.registry import Registry, allows_files, allows_database, database_level, HOMEPAGE
 from flask_limiter.util import get_remote_address
 
@@ -62,23 +64,30 @@ STATIC_PATH = os.path.join(SCRIPT_DIR, "static")
 DB_PATH = os.path.join(config.DB_PATH, "enc_db.json")
 CUSTOM_HOMEPAGE_PATH = config.CUSTOM_HOMEPAGE_PATH
 
-PINTHEON = PintheonMachine(
-    static_path=STATIC_PATH,
-    db_path=DB_PATH,
-    ipfs_daemon=config.IPFS_DAEMON,
-    toml_gen=StellarTomlGenerator,
-    toml_path=os.path.join(config.DATA_DIR, 'well-known'),
-    testnet=(config.NETWORK == 'testnet'),
-    debug=config.DEBUG,
-    fake_ipfs=config.FAKE_IPFS,
-)
-if PINTHEON.state == None or PINTHEON.state == 'spawned':
-     PINTHEON.initialize()
+TOML_PATH = os.path.join(config.DATA_DIR, 'well-known')
+DATABASES_PATH = os.path.join(config.DATA_DIR, 'databases')
+
+def _start_machine():
+    machine = PintheonMachine(
+        static_path=STATIC_PATH,
+        db_path=DB_PATH,
+        ipfs_daemon=config.IPFS_DAEMON,
+        toml_gen=StellarTomlGenerator,
+        toml_path=TOML_PATH,
+        testnet=(config.NETWORK == 'testnet'),
+        debug=config.DEBUG,
+        fake_ipfs=config.FAKE_IPFS,
+    )
+    if machine.state == None or machine.state == 'spawned':
+        machine.initialize()
+    return machine
+
+PINTHEON = _start_machine()
 
 # The owner's own records: one SQLite file per database, beside the node's data.
-DATA = DataStore(os.path.join(config.DATA_DIR, 'databases'))
+DATA = DataStore(DATABASES_PATH)
 # Keys for apps and agents, and which page uses which database.
-REGISTRY = Registry(os.path.join(config.DATA_DIR, 'databases', 'registry.sqlite'))
+REGISTRY = Registry(os.path.join(DATABASES_PATH, 'registry.sqlite'))
 
 ##UTILITIES###
 
@@ -754,6 +763,80 @@ def reset_init():
           admin()
         
      return jsonify({'authorized': False}), 200
+
+_node_reset_lock = threading.Lock()
+
+def _start_over():
+    """Set this node aside and put a new, empty one in its place. Either all
+    of it happens or none: on any failure the old node is as it was."""
+    global PINTHEON, DATA, REGISTRY
+    old = PINTHEON
+    address, _ = old.account_summary()
+    aside = SetAside(config.DATA_DIR)
+    # The node's own records go last: if the process dies part way, what is
+    # left is still the old node and its login, not a new one showing old data.
+    aside.move([
+        (DATABASES_PATH, 'databases'),
+        (CUSTOM_HOMEPAGE_PATH, 'custom_homepage'),
+        (TOML_PATH, 'well-known'),
+        (os.path.join(config.DB_PATH, 'pintheon.ini'), os.path.join('db', 'pintheon.ini')),
+        (DB_PATH, os.path.join('db', 'enc_db.json')),
+    ])
+    try:
+        os.makedirs(CUSTOM_HOMEPAGE_PATH, exist_ok=True)
+        aside.describe(old.node_name, address, f'{old.MFS_SET_ASIDE}/{aside.stamp}')
+        # Reads the contract registry, so it fails without the network.
+        fresh = _start_machine()
+        if not old.set_mfs_aside(aside.stamp):
+            raise RuntimeError('IPFS did not move the old directories')
+    except Exception:
+        aside.undo()
+        raise
+    PINTHEON = fresh
+    DATA = DataStore(DATABASES_PATH)
+    REGISTRY = Registry(os.path.join(DATABASES_PATH, 'registry.sqlite'))
+    _pass_adds.clear()
+    return aside.path
+
+# For an owner who has lost the keystore, so there is no login to ask for.
+# What stands in for it: the request must come by one of this machine's own
+# names, carry a token made from the login page (which another website cannot
+# read), and name the node. Nothing is deleted, and nothing old is shown.
+# Under /admin so that the image's proxy rules already let it through.
+@app.route('/admin/reset', methods=['GET'])
+@limiter.limit("30 per minute")
+@require_local_access
+def reset_node_details():
+    if PINTHEON.state != 'idle':
+        return jsonify({'error': 'There is no finished node here to reset.'}), 409
+    address, balance = PINTHEON.account_summary()
+    return jsonify({'name': PINTHEON.node_name, 'address': address, 'balance': balance}), 200
+
+@app.route('/admin/reset', methods=['POST'])
+@limiter.limit("10 per minute")
+@require_local_access
+@require_fields(['token', 'client_pub', 'name'], source='json')
+def reset_node():
+    data = request.get_json()
+    if not all(isinstance(value, str) for value in data.values()):
+        abort(400)
+    with _node_reset_lock:
+        if PINTHEON.session_expired():
+            PINTHEON.expire_session()
+        if PINTHEON.state != 'idle':
+            return jsonify({'error': 'There is no finished node here to reset.'}), 409
+        if PINTHEON.logged_in:
+            return jsonify({'error': 'Someone is logged in to this node. Log out there first.'}), 409
+        if PINTHEON.session_ends is None or not PINTHEON.verify_session_token(data['client_pub'], data['token']):
+            return jsonify({'error': 'This page is out of date. Reload it and try again.'}), 401
+        if data['name'].strip() != (PINTHEON.node_name or '').strip():
+            return jsonify({'error': "That is not this node's name."}), 400
+        try:
+            _start_over()
+        except Exception as e:
+            print(f'Reset failed: {e}')
+            return jsonify({'error': 'The node could not be reset, and is as it was. Check that this computer is online and that Pintheon has finished starting, then try again.'}), 503
+    return jsonify({'success': True}), 200
 
 @app.route('/new_node', methods=['POST'])
 @require_local_access
