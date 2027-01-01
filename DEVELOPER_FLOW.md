@@ -18,6 +18,8 @@ cp .env.example .env
 
 ## Quick Start
 
+The node reads its contract addresses from the on-chain registry when it starts, and the registry has no testnet entries since it was redeployed on 2026-12-29. Until they are recorded, a start on testnet, the default, stops with an error: put `PINTHEON_NETWORK=mainnet` in front of the commands below. Do not set up a node with a launch token that way unless you mean to spend real funds.
+
 ```bash
 # Local dev — testnet, debug logging, Flask on :5000
 uv run python pintheon.py --debug

@@ -1,141 +1,83 @@
-# Pintheon - Decentralized File and Token Management
+# Pintheon
 
-Pintheon is a decentralized file and token management application that integrates with Stellar blockchain and IPFS for secure, distributed file storage and tokenization.
+Your files, your website and your data, on a computer you own.
 
-## Architecture
+Pintheon is a node that runs at home and serves what you put on it. Files get a permanent address on IPFS, a folder of web pages becomes your homepage, and databases that look like spreadsheets keep the records behind your pages. Everything is managed from an admin page that only answers on your own computer.
 
-Pintheon runs in an Ubuntu 24.04 Apptainer container with persistent storage via bind mounts:
+**Using Pintheon?** You don't need this repository. Download Metavinci, the desktop app that installs and runs the node, from [pintheon.com](https://pintheon.com). The [guide](https://pintheon.com/guide/what-is-pintheon.html) is there too.
 
-- **Container OS**: Ubuntu 24.04
-- **Container Data Path**: `/home/pintheon/data`
-- **Host Bind Mounts**: Configurable per platform (see HOST_CONFIGURATION.md)
+This repository is the node itself, for people who want to read it, run it from source or work on it.
 
-## Features
+## What it does
 
-- **Decentralized File Storage**: IPFS integration for distributed file storage
-- **Stellar Blockchain Integration**: Token creation and management on Stellar network
-- **Encrypted Database**: Secure storage of application data
-- **Apptainer Compatibility**: Containerized deployment with persistent storage
-- **Cross-Platform Host Support**: Linux, macOS, Windows (WSL2)
+- **Files:** stored in IPFS (Kubo), in directories, optionally encrypted for one recipient.
+- **Homepage:** a website uploaded as a ZIP, or an HTML file already on the node.
+- **Databases:** SQLite, edited as spreadsheets. A page served from the node can use one, and its owner decides column by column what visitors may see or add.
+- **Apps and agents:** limited keys for programs on the same computer.
+- **Network features, off until turned on:** tokens for files and public announcements on the Stellar network, paid from the node's own account.
 
-## Storage Architecture
+Setting up a node needs no account, payment or launch token.
 
-Pintheon uses a configurable data storage architecture designed for Apptainer containerization:
+## How it fits together
 
-### Environment Variables
+| Part | Where |
+|---|---|
+| The node: Flask app, state machine, admin page | This repository |
+| The container image: the node, nginx and Kubo | Built separately, run by Metavinci |
+| Metavinci: installs and runs the image, connects the tunnel | [Downloads](https://github.com/inviti8/hvym-apps/releases) |
 
-- `PINTHEON_DATA_DIR`: Base directory for persistent data
-- `PINTHEON_IPFS_PATH`: IPFS repository location (default: `${PINTHEON_DATA_DIR}/ipfs`)
-- `PINTHEON_DB_PATH`: Database storage location (default: `${PINTHEON_DATA_DIR}/db`)
+In the image, nginx serves the node through two doors. Port 9999 is the admin page and port 9998 is what visitors see. Visitors on the internet arrive through a tunnel that Metavinci opens outwards, so no router ports are opened. [How the whole system works](https://pintheon.com/system/overview.html).
 
-### Default Directory Locations
+## Run it from source
 
-**Development Environment** (no environment variables set):
-- **Linux**: `~/.local/share/PINTHEON/`
-- **macOS**: `~/Library/Application Support/PINTHEON/`
-- **Windows**: `%LOCALAPPDATA%\PINTHEON\`
-
-**Container Environment** (Apptainer/Docker):
-- **Container**: `/home/pintheon/data/`
-
-### Directory Structure
-
-```
-PINTHEON_DATA_DIR/
-├── ipfs/                     # IPFS repository
-│   ├── config               # IPFS configuration
-│   ├── swarm.key            # Private swarm key
-│   └── datastore/           # IPFS data storage
-├── db/                      # Database files
-│   └── enc_db.json         # Encrypted database
-└── ...
-```
-
-## Quick Start
-
-### Prerequisites
-
-- Apptainer installed on host system
-- Pintheon container image (`pintheon.sif`)
-
-### Host Platform Setup
-
-**Linux**:
-```bash
-sudo mkdir -p /opt/pintheon/data
-sudo chown $USER:$USER /opt/pintheon/data
-apptainer run --bind /opt/pintheon/data:/home/pintheon/data pintheon.sif
-```
-
-**macOS**:
-```bash
-mkdir -p ~/pintheon/data
-apptainer run --bind ~/pintheon/data:/home/pintheon/data pintheon.sif
-```
-
-**Windows/WSL2**:
-```bash
-mkdir -p /mnt/c/pintheon/data
-apptainer run --bind /mnt/c/pintheon/data:/home/pintheon/data pintheon.sif
-```
-
-### Development Environment
-
-For development on a Linux VM:
-
-1. **Install Dependencies**
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-2. **Start Application** (uses platformdirs defaults; listens on this machine only, at http://127.0.0.1:9999)
-   ```bash
-   python3 pintheon.py
-   ```
-
-3. **Or set custom environment variables**
-   ```bash
-   export PINTHEON_DATA_DIR=/home/test
-   export PINTHEON_IPFS_PATH=/home/test/.ipfs
-   export PINTHEON_DB_PATH=/home/test/db
-   python3 pintheon.py
-   ```
-
-4. **Install IPFS** (if needed)
-   ```bash
-   ./install_kubo.sh
-   ```
-
-## Host Configuration
-
-For detailed host platform configuration, see [HOST_CONFIGURATION.md](HOST_CONFIGURATION.md).
-
-## Migration from Old Structure
-
-If migrating from the previous hardcoded paths:
+Python 3.12:
 
 ```bash
-./migrate_data.sh
+pip install uv
+uv venv --python 3.12
+uv pip install -r requirements.txt
 ```
 
-## Configuration
+To look at the admin page with sample data, with no login and no IPFS:
 
-See `CONFIGURATION.md` for detailed configuration options and troubleshooting.
+```bash
+PINTHEON_NETWORK=mainnet uv run python pintheon.py --preview
+# open http://127.0.0.1:5000/preview
+```
+
+To run a real node without IPFS installed:
+
+```bash
+PINTHEON_NETWORK=mainnet uv run python pintheon.py --fake-ipfs
+# open http://127.0.0.1:9999/admin
+```
+
+Leave out `--fake-ipfs` to use a Kubo daemon at `127.0.0.1:5001`. In PowerShell, set the variable first: `$env:PINTHEON_NETWORK = 'mainnet'`.
+
+- **Why `mainnet`:** the node reads its contract addresses from the Stellar network when it starts, and the registry has no testnet entries at the moment. On testnet, the default, it stops with an error. Setting up a node without a launch token spends nothing and sends nothing to the network.
+- **For your own machine only:** this is a development server with no TLS, and it has the admin page and the public pages on one port. Don't expose it.
+
+[DEVELOPER_FLOW.md](DEVELOPER_FLOW.md) covers flags, settings, debug mode and running behind gunicorn and nginx. [docs/NODE_DATABASES.md](docs/NODE_DATABASES.md) is the design of the databases.
+
+## Tests
+
+```bash
+uv pip install pytest
+uv run python -m pytest tests
+```
+
+They need no network, IPFS or funds.
+
+## Where data is kept
+
+`PINTHEON_DATA_DIR` sets the folder. Without it, the node uses your system's usual place for application data, or `/home/pintheon/data` in a container.
+
+Setup gives you a keystore file. That file and its password are the only way to log in, and they unlock the node's secrets, so keep a copy of both somewhere safe.
 
 ## Security
 
-- Database encryption using master key
-- IPFS private network with swarm key
-- Configurable directory permissions
-- Environment-based configuration
+The admin page refuses requests that don't arrive under the computer's own names. Each request it accepts is signed and works once. The node's Stellar secret is sealed with a key that comes from your keystore. More in the [security model](https://pintheon.com/system/security.html).
 
-## Development
+## Licence
 
-- **Database**: TinyDB with encrypted JSON storage
-- **Blockchain**: Stellar SDK with Soroban contracts
-- **IPFS**: Kubo daemon with custom configuration
-- **Web Framework**: Flask with CORS support
-
-## License
-
-[Add your license information here]
+Pintheon is source-available under the [Business Source License 1.1](LICENSE); it is not open source yet. You may use it for development, testing, education, research and personal non-commercial purposes, and members of the HEAVYMETA cooperative may use it for any purpose under their membership agreement. On 9 March 2029 it changes to the GNU AGPL v3.0. The [LICENSE](LICENSE) file is what counts.
