@@ -1853,6 +1853,7 @@ MAIL = Mail(os.path.join(MAIL_PATH, 'index'), MAIL_SOCKET) if MAIL_SOCKET else N
 
 MAIL_WORDS = {
     'closed': 'Private Mail is locked. Open it first.',
+    'busy': 'Private Mail is busy fetching mail. Try again in a moment.',
     'not-set-up': 'Private Mail is not set up yet. Metavinci sets it up for accounts that have it. At first these are Collective members.',
     'bad-name': 'Give the contact a name of up to 60 characters, on one line.',
     'bad-text': 'Write something, up to 12,000 characters. Longer mail comes in a later version.',
@@ -1881,7 +1882,12 @@ def _mail_key():
         pass
     key = secrets.token_urlsafe(32)
     os.makedirs(MAIL_PATH, mode=0o700, exist_ok=True)
-    handle = os.open(path + '.new', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.unlink(path + '.new')            # left by a start that was cut off
+    except FileNotFoundError:
+        pass
+    # Made new, by us: never written through something another program put there.
+    handle = os.open(path + '.new', os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
     with os.fdopen(handle, 'w') as f:
         f.write(PINTHEON._seal(key))
         f.flush()
@@ -1945,7 +1951,7 @@ def mail_route(action):
 
         checked.__name__ = 'mail_' + action
         # Under /admin so that the image's proxy rules already let it through.
-        app.add_url_rule('/admin/mail/' + action, endpoint='mail_' + action, view_func=wrapper, methods=['POST'])
+        app.add_url_rule('/admin/mail/' + action, endpoint='mail_' + action, view_func=limiter.limit('60 per minute')(wrapper), methods=['POST'])
         return f
     return decorator
 
@@ -1999,12 +2005,15 @@ def mail_messages(data):
     for m in messages:
         if m['out']:
             shown.append({'row': m['row'], 'out': True, 'text': m['text'], 'state': m['state'], 'reason': m.get('reason'),
+                          # Not written here: the mail program says this mailbox sent it.
+                          'taken_over': bool(m.get('taken_over')),
                           'time': m.get('written') or m.get('time')})
         elif not m.get('repeat_of'):
             shown.append({'row': m['row'], 'out': False, 'time': m.get('time'), 'withdrawn': m['withdrawn'],
                           # The first version is the message. Later ones are shown beside it, dated.
                           'text': m['versions'][0]['text'],
-                          'changed': [{'text': v['text'], 'seen': v['seen']} for v in m['versions'][1:]]})
+                          'changed': [{'text': v['text'], 'seen': v['seen']} for v in m['versions'][1:]],
+                          'more_changes': bool(m.get('more_versions'))})
     return {'messages': shown, 'missing': missing}
 
 

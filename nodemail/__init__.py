@@ -2,17 +2,25 @@
 
 See docs/PRIVATE_MAIL.md. First version for tests: text only.
 """
+import base64
+import contextlib
 import os
 import re
 import threading
 import time
 
 from .link import Link, LinkError, Refused, INVITATION, CODE
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
 from .record import Record, WrongKey, PAGE
 
 __all__ = ['Mail', 'MailError', 'LinkError', 'WrongKey']
 
 MAX_TEXT = 12_000           # one message; longer text comes with stage 1b
+MAX_PAGES = 20_000          # of one conversation, when all of it is compared
+CATCH_UP_TIME = 300         # seconds for one comparison with the bridge
+WAIT = 15                   # seconds a request waits for its turn
 NAME = re.compile(r'[^\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]{1,60}')
 
 
@@ -22,6 +30,13 @@ class MailError(Exception):
     def __init__(self, reason):
         super().__init__(reason)
         self.reason = reason
+
+
+def mailbox_key(mail_key):
+    """What the bridge gets to open the mailbox. Made from the mail key, which
+    itself never leaves the node: the bridge cannot open the node's record."""
+    made = HKDF(hashes.SHA256(), 32, None, b'pintheon-mail-mailbox-v1').derive(mail_key.encode())
+    return base64.urlsafe_b64encode(made).decode().rstrip('=')
 
 
 class Mail:
@@ -46,7 +61,7 @@ class Mail:
             link = None
             try:
                 link = Link(self._socket_path)
-                link.ask('open', key=mail_key, smp=smp, xftp=xftp)
+                link.ask('open', key=mailbox_key(mail_key), smp=smp, xftp=xftp)
             except BaseException as error:
                 if link is not None:
                     link.close()
@@ -61,7 +76,11 @@ class Mail:
             self.link, self.record = link, record
             self._caught_up.clear()
             self._stop.clear()
-            self.catch_up(everything=True)
+            try:
+                self.catch_up(everything=True)
+            except BaseException:
+                self._drop()                # never open without a watcher
+                raise
         threading.Thread(target=self._watch, daemon=True).start()
 
     def erase_old_mailbox(self):
@@ -83,19 +102,45 @@ class Mail:
     def lock(self):
         """"Lock now", and whenever the node stops: the bridge forgets the key."""
         self._stop.set()
-        with self._lock:
-            if not self.is_open:
-                return
-            try:
-                self.link.ask('close')
-            except (LinkError, Refused):
-                pass
-            self._drop()
+        if not self._lock.acquire(timeout=WAIT):
+            link = self.link                # someone waits for the bridge: end that
+            if link is not None:
+                link.close()
+            self._lock.acquire()
+        try:
+            self._lock_now()
+        finally:
+            self._lock.release()
+
+    def _lock_now(self):
+        if not self.is_open:
+            return
+        try:
+            self.link.ask('close')
+        except (LinkError, Refused):
+            pass
+        self._drop()
 
     def _drop(self):
-        self.link.close()
-        self.record.close()
+        if self.link is not None:
+            self.link.close()
+            self.record.close()
         self.link = self.record = None
+
+    @contextlib.contextmanager
+    def _turn(self):
+        """One request at a time, and none waits long: the whole node has one worker.
+        If the bridge fails in it, the mailbox is closed, and the next login opens it."""
+        if not self._lock.acquire(timeout=WAIT):
+            raise MailError('busy')
+        try:
+            self._need()
+            yield
+        except LinkError:
+            self._drop()
+            raise
+        finally:
+            self._lock.release()
 
     def _watch(self):
         last_full = time.monotonic()
@@ -108,7 +153,9 @@ class Mail:
                     if everything or self.link.events():
                         self.catch_up(everything=everything)
                         last_full = time.monotonic() if everything else last_full
-                except LinkError:
+                except Exception as error:  # whatever it is: never open without a watcher
+                    if not isinstance(error, LinkError):
+                        print(f'Private Mail closed: {type(error).__name__}')
                     self._drop()            # the next login opens it again
                     return
 
@@ -133,23 +180,35 @@ class Mail:
         """
         with self._lock:
             self._need()
+            until = time.monotonic() + CATCH_UP_TIME
             self.link.look = False
-            self.record.take_contacts(self.link.ask('contacts')['contacts'])
+            self.record.take_contacts(self._must('contacts')['contacts'])
             for contact in self.record.contacts():
                 if contact['contact'] is None or contact['gone']:
                     continue
                 full = everything or contact['row'] not in self._caught_up
                 before = None
-                while True:
-                    page = self.link.ask('items', contact=contact['contact'], count=PAGE,
-                                         **({'before': before} if before else {}))
+                for _ in range(MAX_PAGES):
+                    if time.monotonic() > until:
+                        raise LinkError('too-slow')
+                    page = self._must('items', contact=contact['contact'], count=PAGE,
+                                      **({'before': before} if before else {}))
                     self.record.take_items(contact['row'], page['items'])
-                    if not full or not page['full'] or page['lowest'] is None or page['lowest'] == before:
+                    if not full or not page['full'] or page['lowest'] is None \
+                            or (before is not None and page['lowest'] >= before):
                         break
                     before = page['lowest']
                 if full:
                     self._caught_up.add(contact['row'])
                     self._hand_over(contact)
+
+    def _must(self, action, **values):
+        """For what the bridge has no reason to refuse."""
+        try:
+            return self.link.ask(action, **values)
+        except Refused:
+            self.link.close()
+            raise LinkError('bridge-refused')
 
     def _hand_over(self, contact):
         # Only after a full comparison: what the bridge already has was found there.
@@ -171,15 +230,13 @@ class Mail:
         return name.strip()
 
     def invite(self, name):
-        with self._lock:
-            self._need()
+        with self._turn():
             name = self._name(name)
             answer = self._ask('invite')
             return {'row': self.record.add_contact(name, answer['conn']), 'link': answer['link']}
 
     def accept(self, name, invitation):
-        with self._lock:
-            self._need()
+        with self._turn():
             name = self._name(name)
             if not isinstance(invitation, str) or not INVITATION.fullmatch(invitation.strip()):
                 raise MailError('not-an-invitation')
@@ -187,24 +244,20 @@ class Mail:
             return {'row': self.record.add_contact(name, answer['conn'])}
 
     def contacts(self):
-        with self._lock:
-            self._need()
+        with self._turn():
             return self.record.contacts()
 
     def messages(self, row):
-        with self._lock:
-            self._need()
+        with self._turn():
             self._contact(row, ready=False)
             return self.record.messages(row), self.record.missing(row)
 
     def safety(self, row):
-        with self._lock:
-            self._need()
+        with self._turn():
             return self._ask('safety', contact=self._contact(row)['contact'])['code']
 
     def compared(self, row, code):
-        with self._lock:
-            self._need()
+        with self._turn():
             if not isinstance(code, str) or not CODE.fullmatch(code):
                 raise MailError('bad-code')
             done = self._ask('compared', contact=self._contact(row)['contact'], code=code)['compared']
@@ -212,8 +265,7 @@ class Mail:
             return done
 
     def send(self, row, text, anyway=False):
-        with self._lock:
-            self._need()
+        with self._turn():
             contact = self._contact(row)
             if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT or '\x00' in text:
                 raise MailError('bad-text')

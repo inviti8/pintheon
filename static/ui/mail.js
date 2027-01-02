@@ -161,13 +161,13 @@ const Thread = ({ contact, reload }) => {
             ${!contact.ready && !contact.gone ? html`<${Notice} kind="info">Nobody has used this invitation yet.<//>` : null}
             ${contact.ready && !contact.compared ? html`<${Notice} kind="warning">Not compared yet. Someone used the invitation you made for ${label(contact)}. Compare the safety number before you write anything private.<//>` : null}
             ${contact.ready && !contact.unchanging ? html`<${Notice} kind="warning">This contact's mail could change or disappear after it arrives. What this node has recorded stays.<//>` : null}
-            ${thread && thread.missing.length ? html`<${Notice} kind="warning">Something from ${label(contact)} did not arrive: ${thread.missing.length === 1 ? 'one message' : thread.missing.length + ' messages'}.<//>` : null}
+            ${thread && thread.missing ? html`<${Notice} kind="warning">Something from ${label(contact)} did not arrive: ${thread.missing === 1 ? 'one message' : thread.missing >= 1000 ? 'many messages' : thread.missing + ' messages'}.<//>` : null}
 
             ${thread === null ? html`<p class="muted">Loading</p>` : thread.messages.length === 0 ? html`<p class="empty">No mail yet.</p>` : html`
                 <ol class="mail-list">
                     ${thread.messages.map((m) => html`
                         <li key=${m.row} class=${m.out ? 'mail-item mail-out' : 'mail-item'}>
-                            <div class="mail-meta">${m.out ? 'You' : label(contact)} · ${when(m.time)}${m.out ? ' · ' + (STATES[m.state] || 'Waiting') : ''}</div>
+                            <div class="mail-meta">${m.out ? (m.taken_over ? 'Sent from this mailbox, not written here' : 'You') : label(contact)} · ${when(m.time)}${m.out ? ' · ' + (STATES[m.state] || 'Waiting') : ''}</div>
                             ${m.text === null ? html`<p class="muted">${label(contact)} sent something this node cannot show.</p>` : html`<p class="mail-text">${m.text}</p>`}
                             ${m.withdrawn ? html`<p class="muted">The sender asked to withdraw this.</p>` : null}
                             ${(m.changed || []).map((v) => html`
@@ -256,7 +256,7 @@ export const Mail = ({ path }) => {
                                 </button>
                             </li>`)}
                     </ul>
-                    ${contact ? html`<${Thread} contact=${contact} reload=${() => act('state')} />` : html`<p class="empty">Choose a contact, or invite someone.</p>`}
+                    ${contact ? html`<${Thread} key=${contact.row} contact=${contact} reload=${() => act('state')} />` : html`<p class="empty">Choose a contact, or invite someone.</p>`}
                 </div>` : null}
 
             ${dialog === 'invite' || dialog === 'accept' ? html`<${AddDialog} mode=${dialog} onDone=${() => act('state')} onClose=${() => setDialog(null)} />` : null}

@@ -59,7 +59,7 @@ SimpleX is a messaging network without user accounts. Two parties share message 
 SimpleX's terminal program is not used: the library takes the mailbox key in memory, opens no control port and prints no message text.
 
 - The node and the bridge talk over one connection, a socket in a Docker volume that only these two containers share and that holds nothing else. Files travel over the same connection. There is no shared folder.
-- From the mail container only the internet can be reached: not the node's ports, not the computer, not the local network. A Docker network of its own does not give that, so the image blocks local and private addresses itself before the bridge starts, closes IPv6, then gives up all rights, and does not start if it cannot. It publishes no port.
+- From the mail container only the mail servers can be reached: not the node's ports, not the computer, not the local network, not the rest of the internet. A Docker network of its own does not give that, and a list of local addresses to refuse is not enough either, because a computer can have a public address of its own. So the image allows the servers' addresses and refuses everything else before the bridge starts, closes IPv6, and does not start if it cannot. The bridge then runs without any rights. What stays open is the name service Docker gives the container. It publishes no port.
 - The node trusts nothing that comes from the bridge: it checks every answer itself, as if a stranger had sent it.
 
 So mail does not pass through the tunnel, and nothing new on the node is reachable from the internet.
@@ -129,7 +129,7 @@ Mail does not change after it arrives:
 
 ### Receiving while the node is locked
 
-The mailbox is encrypted with a mail key. The key is sealed like the node's other secrets, and only the owner's login opens it. The node passes it to the bridge over their connection, and the bridge keeps it in memory only. Without a key the bridge refuses to open or create a mailbox.
+The mailbox is encrypted with a mail key. The key is sealed like the node's other secrets, and only the owner's login opens it. The node makes two keys from it: one for its own record, and one that it passes to the bridge over their connection to open the mailbox. The bridge keeps its key in memory only and cannot open the node's record with it. Without a key the bridge refuses to open or create a mailbox.
 
 Mail is not lost while the node is locked: it waits on the message server, as if the node were off. The sender sees "Sent" and not "Delivered". A node that is not unlocked for 14 days starts losing mail, so the node asks the owner, on a page that needs no login, to log in "to receive your mail". It cannot say whether there is any. After more than 14 days away the owner is told: "Mail sent to you before [date] may be lost. Its senders are told."
 
@@ -156,8 +156,8 @@ The node's tunnel address contains its Stellar address. Used for mail, it would 
 | Files kept | 30 days (default 48 hours) | An attachment must outlast its message, with time left to fetch it |
 | Removed queues kept | 1 day (default 21) | Nothing stays longer than needed |
 | Passwords | One for the message server and another for the file server, which nodes receive with their access | Otherwise anyone may use our servers |
-| Limits for each network address | Connections, new queues, uploads and traffic, in front of both servers | One user must not be able to fill them |
-| Outgoing connections of the message server | To public addresses only | It passes messages on to other servers, and must not reach our own inner network |
+| Limits | A share of the processor and of memory for each server, a fixed size for waiting messages and for files. **Not built: limits for each network address.** A node holds one connection for each contact, so a simple limit on connections would cut honest nodes off | One user must not be able to fill them. Until there are limits for each address, one member with the password can fill the stores and stop mail for all; the password is then changed |
+| Outgoing connections of the message server | To public addresses only, enforced for the service by systemd | It passes messages on to other servers, to any address a client names, and must not reach the machine's own programs or the hosting company's network |
 | Logs | Errors only, and no network addresses kept, also in whatever runs in front. The same for the tunnel server | |
 | Statistics, control port, name service | Off | Not needed |
 | Backups | Encrypted, kept a few days. The servers' own keys are backed up offline | Without those keys every contact would be lost |

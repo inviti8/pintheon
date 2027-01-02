@@ -78,6 +78,8 @@ def test_written_before_it_is_handed_over_and_never_twice(mail):
     mail.bridge.fail_after_send = True          # the bridge takes it, then everything stops
     with pytest.raises(LinkError):
         mail.send(1, 'hello')
+    assert not mail.is_open                     # a bridge that fails closes the mailbox
+    mail.record, mail.link = Record(mail._record_path, KEY), mail.bridge
     message = mail.record.messages(1)[0]
     assert (message['text'], message['state'], message['item']) == ('hello', 'waiting', None)
 
@@ -158,10 +160,10 @@ def test_gaps_in_the_contacts_numbers_are_named(mail):
     for n in (1, 2, 5):
         mail.bridge.item(1, False, f'number {n}', mail_id=f'{n}' * 22, n=n)
     mail.catch_up()
-    assert mail.messages(1)[1] == [3, 4]
+    assert mail.messages(1)[1] == 2
     mail.bridge.item(1, False, 'late', mail_id='3' * 22, n=3)
     mail.catch_up()
-    assert mail.messages(1)[1] == [4]
+    assert mail.messages(1)[1] == 1
 
 
 def test_the_name_is_the_owners(mail):
@@ -235,14 +237,106 @@ def test_a_good_answer_passes_and_loses_what_is_not_expected():
     assert ANSWERS['items'](items(state='somethingNew'))['items'][0]['state'] == 'invalid'
 
 
-@pytest.mark.parametrize('change', [
-    {'item': '3'}, {'item': True}, {'item': 0}, {'item': 2 ** 40}, {'out': 1}, {'text': None}, {'text': ['hi']},
-    {'text': 'x' * 64_001}, {'kind': 'html'}, {'time': 'yesterday'}, {'state': 'a b'}, {'id': 'x' * 65},
-    {'mail_id': 'short', 'n': 1}, {'mail_id': 'a' * 22, 'n': '1'}, {'mail_id': 'a' * 22}, {'changed': 'no'},
-])
-def test_wrong_items_are_not_taken(change):
+@pytest.mark.parametrize('change', [{'item': '3'}, {'item': True}, {'item': 0}, {'item': 2 ** 40}, {'item': None}])
+def test_an_item_without_a_good_number_is_not_taken(change):
     with pytest.raises(LinkError):
         ANSWERS['items'](items(**change))
+
+
+@pytest.mark.parametrize('change,taken', [
+    # What a contact sends decides these. A wrong part is left out; the link stays.
+    ({'text': None}, {'text': None}), ({'text': ['hi']}, {'text': None}), ({'text': 'x' * 64_001}, {'text': None}),
+    ({'kind': 'html'}, {'text': None}), ({'time': 'yesterday'}, {'time': None}), ({'state': 'a b'}, {'state': 'invalid'}),
+    ({'id': 'x' * 6500}, {'text': 'hi'}), ({'out': 1}, {'out': False}), ({'changed': 'no'}, {'changed': False}),
+    ({'withdrawn': 1}, {'withdrawn': False}),
+    ({'mail_id': 'short', 'n': 1}, {'mail_id': None, 'n': None, 'text': 'hi'}),
+    ({'mail_id': 'a' * 22, 'n': '1'}, {'mail_id': None, 'n': None}),
+    ({'mail_id': 'a' * 22}, {'mail_id': None, 'n': None}),
+    ({'mail_id': 'a' * 22, 'n': 2 ** 31}, {'mail_id': None, 'n': None}),
+    ({'mail_id': 'a' * 22, 'n': 7, 'text': 'x' * 64_001}, {'mail_id': None, 'n': None, 'text': None}),
+])
+def test_a_wrong_part_of_an_item_is_left_out_and_the_link_stays(change, taken):
+    item = ANSWERS['items'](items(**change))['items'][0]
+    assert {name: item[name] for name in taken} == taken and 'shared' not in item and 'id' not in item
+
+
+def test_an_unreadable_item_is_recorded_as_that_and_mail_goes_on(mail):
+    mail.bridge.item(1, False, None)
+    mail.bridge.item(1, False, 'after it')
+    mail.catch_up()
+    first, second = mail.record.messages(1)
+    assert first['readable'] is False and second['versions'][0]['text'] == 'after it' and mail.is_open
+
+
+def test_a_huge_running_number_costs_nothing(mail):
+    mail.bridge.item(1, False, 'far ahead', mail_id='9' * 22, n=2 ** 31 - 1)
+    mail.catch_up()
+    assert mail.messages(1)[1] == 1000          # "many"
+
+
+def test_a_message_changed_again_and_again_keeps_the_first_and_the_newest(mail):
+    entry = mail.bridge.item(1, False, 'version 0')
+    mail.catch_up()
+    for n in range(1, 60):
+        entry['text'] = f'version {n}'
+        mail.catch_up()
+    message = mail.record.messages(1)[0]
+    texts = [v['text'] for v in message['versions']]
+    assert len(texts) == 20 and texts[0] == 'version 0' and texts[-1] == 'version 59' and message['more_versions']
+
+
+def test_a_sealed_field_does_not_open_in_another_row(mail):
+    mail.catch_up()
+    mail.record.add_contact('Eve', 2)
+    db = mail.record.db
+    first = db.execute('SELECT sealed FROM contacts WHERE id = 1').fetchone()[0]
+    db.execute('UPDATE contacts SET sealed = ? WHERE id = 2', (first,))
+    with pytest.raises(WrongKey):
+        mail.record.contacts()
+    db.execute('DELETE FROM contacts WHERE id = 2')
+    mail.send(1, 'for Ben')
+    # a copy of the waiting message under another contact, or with another direction or id
+    for contact_row, out, mail_id in ((5, 1, None), (1, 0, None), (1, 1, 'x' * 22)):
+        db.execute('DELETE FROM messages WHERE id > 1')
+        db.execute('INSERT INTO messages (contact_row, out, item, mail_id, sealed) '
+                   'SELECT ?, ?, NULL, COALESCE(?, mail_id), sealed FROM messages WHERE id = 1', (contact_row, out, mail_id))
+        with pytest.raises(WrongKey):
+            mail.record.messages(contact_row)
+
+
+def test_whatever_fails_while_watching_closes_the_mailbox(mail, monkeypatch):
+    monkeypatch.setattr(mail, 'catch_up', lambda everything=False: 1 / 0)
+    mail._stop.clear()
+    mail._watch()                               # returns instead of dying with the mailbox open
+    assert not mail.is_open
+
+
+def test_a_refusal_where_none_is_expected_closes_the_mailbox(mail):
+    def refuse(action, **values):
+        raise Refused('failed')
+    mail.bridge.ask = refuse
+    with pytest.raises(LinkError):
+        mail.catch_up()
+    with pytest.raises(LinkError):
+        with mail._turn():
+            mail.catch_up()
+    assert not mail.is_open
+
+
+def test_a_request_does_not_wait_for_ever_for_its_turn(mail, monkeypatch):
+    import threading
+    monkeypatch.setattr(nodemail, 'WAIT', 0.2)
+    held, go = threading.Event(), threading.Event()
+
+    def hold():
+        with mail._lock:
+            held.set()
+            go.wait(5)
+    threading.Thread(target=hold).start()
+    held.wait(5)
+    with pytest.raises(MailError, match='busy'):
+        mail.contacts()
+    go.set()
 
 
 @pytest.mark.parametrize('action,answer', [

@@ -9,18 +9,21 @@ import json
 import re
 import select
 import socket
+import time
 
 MAX_LINE = 8 * 1024 * 1024
 MAX_TEXT = 64_000
 WORD = re.compile(r'[A-Za-z_-]{1,40}(:[A-Za-z_]{0,40})?')
 MAIL_ID = re.compile(r'[A-Za-z0-9_-]{16,40}')
-SHARED_ID = re.compile(r'[A-Za-z0-9+/=_-]{1,64}')
 TIME = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?Z')
 CODE = re.compile(r'[0-9 ]{10,200}')
 INVITATION = re.compile(r'(simplex:/invitation#|https://[a-z0-9.-]{1,120}(:\d{1,5})?/i#)[A-Za-z0-9%&=?/._~:@+,;!*()#-]{20,4000}')
 STATES = {'sndNew', 'sndSent', 'sndRcvd', 'sndErrorAuth', 'sndError', 'sndWarning',
           'rcvNew', 'rcvRead', 'invalid'}
 BIG = 2 ** 31
+MAX_EVENTS = 1000           # lines the bridge may say by itself before it must answer
+# Not shown and not stored in a name: controls, line breaks, direction marks, zero-width characters.
+UNSEEN = re.compile('[\x00-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]')
 
 
 class LinkError(Exception):
@@ -67,25 +70,34 @@ def _contact(raw):
     return {'contact': _int(raw.get('contact')), 'conn': _int(raw.get('conn'), none=True),
             'ready': _bool(raw.get('ready')), 'compared': _bool(raw.get('compared')),
             'unchanging': _bool(raw.get('unchanging')),
-            'calls_themselves': _str(raw.get('calls_themselves'), limit=80)}
+            'calls_themselves': UNSEEN.sub('', _str(raw.get('calls_themselves'), limit=80)).strip()}
+
+
+def _or(check, value, *how, otherwise=None):
+    try:
+        return check(value, *how)
+    except LinkError:
+        return otherwise
 
 
 def _item(raw):
-    item = {'item': _int(raw.get('item')), 'out': _bool(raw.get('out')),
-            'state': _str(raw.get('state'), WORD, 60),
-            'shared': _str(raw.get('id'), SHARED_ID, none=True),
-            'time': _str(raw.get('time'), TIME, none=True),
-            'changed': _bool(raw.get('changed')), 'withdrawn': _bool(raw.get('withdrawn')),
-            'vanishes': _bool(raw.get('vanishes')), 'text': None, 'mail_id': None, 'n': None}
+    """One item of a conversation. What a contact sends decides what is in it,
+    so nothing in it may close the link: the mailbox would stay shut for as
+    long as the item is there. A part that is not as expected is left out, and
+    an item whose text is left out is recorded as something unreadable."""
+    item = {'item': _int(raw.get('item')),          # the bridge's own number: this one must be right
+            'out': raw.get('out') is True,
+            'state': _or(_str, raw.get('state'), WORD, 60, otherwise='invalid'),
+            'time': _or(_str, raw.get('time'), TIME),
+            'changed': raw.get('changed') is True, 'withdrawn': raw.get('withdrawn') is True,
+            'vanishes': raw.get('vanishes') is True, 'text': None, 'mail_id': None, 'n': None}
     if item['state'] not in STATES:
         item['state'] = 'invalid'
     if raw.get('kind') == 'text':
-        item['text'] = _str(raw.get('text'))
-        if 'mail_id' in raw:
-            item['mail_id'] = _str(raw.get('mail_id'), MAIL_ID)
-            item['n'] = _int(raw.get('n'))
-    elif raw.get('kind') != 'other':
-        raise LinkError('bad-answer')
+        item['text'] = _or(_str, raw.get('text'))
+        mail_id, n = _or(_str, raw.get('mail_id'), MAIL_ID), _or(_int, raw.get('n'))
+        if item['text'] is not None and mail_id is not None and n is not None:
+            item['mail_id'], item['n'] = mail_id, n
     return item
 
 
@@ -102,7 +114,7 @@ ANSWERS = {
     'safety': lambda a: {'code': _str(a.get('code'), CODE)},
     'compared': lambda a: {'compared': _bool(a.get('compared'))},
     'send': lambda a: {'item': _int(a.get('item'))},
-    'items': lambda a: {'items': [_item(i) for i in _list(a.get('items'), 200)],
+    'items': lambda a: {'items': [_item(i) for i in _list(a.get('items'), 64)],
                         'lowest': _int(a.get('lowest'), none=True), 'highest': _int(a.get('highest'), none=True),
                         'full': _bool(a.get('full'))},
 }
@@ -110,6 +122,7 @@ ANSWERS = {
 
 class Link:
     def __init__(self, path, timeout=60):
+        self._timeout = timeout
         self.look = True                    # something may have changed: look at everything
         self._number = 0
         self._waiting = b''
@@ -121,10 +134,14 @@ class Link:
             self._socket.close()
             raise LinkError('no-bridge')
 
-    def _line(self, wait):
-        """One line from the bridge, or None if none comes within `wait` seconds."""
+    def _line(self, until):
+        """One line from the bridge, or None if none is complete at the time `until`."""
         while b'\n' not in self._waiting:
-            if wait is not None and not select.select([self._socket], [], [], wait)[0]:
+            try:
+                ready = select.select([self._socket], [], [], max(0, until - time.monotonic()))[0]
+            except (OSError, ValueError):   # closed meanwhile
+                raise LinkError('bridge-gone')
+            if not ready:
                 return None
             try:
                 piece = self._socket.recv(65536)
@@ -137,7 +154,7 @@ class Link:
         line, self._waiting = self._waiting.split(b'\n', 1)
         try:
             answer = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             answer = None
         if not isinstance(answer, dict):
             self.close()
@@ -146,23 +163,27 @@ class Link:
 
     def events(self):
         """Take in what the bridge said by itself. True if there is reason to look."""
-        while True:
-            line = self._line(0)
-            if line is None:
-                break
+        for _ in range(MAX_EVENTS):
+            if self._line(0) is None:
+                return self.look
             self.look = True                # whatever it was
-        return self.look
+        self.close()                        # it does nothing but talk
+        raise LinkError('bad-answer')
 
     def ask(self, action, **values):
+        """The bridge's checked answer. It has `timeout` seconds for all of it."""
         check = ANSWERS[action]
+        until = time.monotonic() + self._timeout
         self._number += 1
         try:
             self._socket.sendall(json.dumps({'id': self._number, 'action': action, **values}).encode() + b'\n')
         except OSError:
             self.close()
             raise LinkError('bridge-gone')
-        while True:
-            answer = self._line(None)
+        for _ in range(MAX_EVENTS):
+            answer = self._line(until)
+            if answer is None:
+                break
             if 'event' in answer:
                 self.look = True
                 continue
@@ -180,6 +201,8 @@ class Link:
                 self.close()
                 raise LinkError('bad-answer')
             raise Refused(reason)
+        self.close()
+        raise LinkError('bridge-gone')
 
     def close(self):
         try:

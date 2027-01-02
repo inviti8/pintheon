@@ -45,7 +45,7 @@ def main():
     except WrongKey: wrong = True
     ok(wrong, 'A wrong key opens neither record nor mailbox')
     ben = node(w, 'ben'); got = until(lambda: len(texts(ben, B, False)) == 4 and texts(ben, B, False))
-    ok(got and [m['n'] for m in got] == [1, 2, 3, 4] and ben.messages(B)[1] == [], 'After logging in Ben has all of it, in order, nothing missing')
+    ok(got and [m['n'] for m in got] == [1, 2, 3, 4] and ben.messages(B)[1] == 0, 'After logging in Ben has all of it, in order, nothing missing')
     ok(until(lambda: all(m['state'] == 'delivered' for m in texts(ana, A, True))), 'and Ana sees all of it delivered')
     ok(len(texts(ben, B, True)) == 1 and len(texts(ana, A, False)) == 1, 'Nothing appears twice after closing and opening')
     # a node that starts again meets the mailbox of the node before it

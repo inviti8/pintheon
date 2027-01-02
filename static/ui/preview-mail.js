@@ -15,15 +15,15 @@ const contacts = [
 ];
 const threads = {
     1: {
-        missing: [],
+        missing: 0,
         messages: [
             { row: 1, out: true, text: 'Lunch on Friday?\n\nAt the usual place.', state: 'delivered', reason: null, time: now() - 7200 },
             { row: 2, out: false, text: 'Yes. Twelve?', time: new Date(Date.now() - 3600000).toISOString(), withdrawn: false, changed: [{ text: 'Yes. One?', seen: now() - 1800 }] },
             { row: 3, out: true, text: 'One is fine.', state: 'sent', reason: null, time: now() - 600 },
         ],
     },
-    2: { missing: [3], messages: [{ row: 4, out: false, text: 'Hello, this is Ben.', time: new Date().toISOString(), withdrawn: false, changed: [] }] },
-    3: { missing: [], messages: [] },
+    2: { missing: 1, messages: [{ row: 4, out: false, text: 'Hello, this is Ben.', time: new Date().toISOString(), withdrawn: false, changed: [] }] },
+    3: { missing: 0, messages: [] },
 };
 
 const state = () => ({ open, contacts: open ? JSON.parse(JSON.stringify(contacts)) : [] });
@@ -36,7 +36,7 @@ const add = (name, ready) => {
     if (!name || !name.trim()) throw new ApiError('Give the contact a name of up to 60 characters, on one line.', 400, { reason: 'bad-name' });
     const row = next++;
     contacts.push({ row, name: name.trim(), ready, compared: false, calls_themselves: ready ? 'mail' : '', gone: false, unchanging: true, unexpected: false });
-    threads[row] = { missing: [], messages: [] };
+    threads[row] = { missing: 0, messages: [] };
     return row;
 };
 

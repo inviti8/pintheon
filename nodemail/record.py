@@ -8,7 +8,8 @@ holds, item by item, and takes over what is missing.
 The file is SQLite. Everything that says something (names, text, states,
 times) is in fields encrypted with a key made from the mail key. Readable
 are row numbers, which row belongs to which contact, the direction, and our
-random message ids.
+random message ids. Each encrypted field is tied to its row and to those
+readable values: moved to another row, it does not open.
 """
 import json
 import os
@@ -34,7 +35,9 @@ CREATE INDEX IF NOT EXISTS messages_mail_id ON messages (contact_row, out, mail_
 # The owner's words for SimpleX's states. A state never goes back from "delivered".
 OUT_STATES = {'sndNew': 'waiting', 'sndSent': 'sent', 'sndRcvd': 'delivered',
               'sndErrorAuth': 'not-sent', 'sndError': 'not-sent', 'sndWarning': 'waiting'}
-PAGE = 200
+PAGE = 32                   # items asked for at a time: the answer has to fit in one line of the link
+MAX_VERSIONS = 20           # of one message that its sender keeps changing
+MANY = 1000
 
 
 class WrongKey(Exception):
@@ -46,11 +49,8 @@ class Record:
         key = HKDF(hashes.SHA256(), 32, None, b'pintheon-mail-record-v1').derive(mail_key.encode())
         self._seal = AESGCM(key)
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))     # never there with wider rights
         self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
         self.db.executescript('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;' + SCHEMA)
         row = self.db.execute("SELECT sealed FROM about WHERE name = 'record'").fetchone()
         if row is None:
@@ -60,13 +60,18 @@ class Record:
 
     # -- sealing --------------------------------------------------------
 
-    def _close(self, kind, value):
-        nonce = secrets.token_bytes(12)
-        return nonce + self._seal.encrypt(nonce, json.dumps(value).encode(), kind.encode())
+    @staticmethod
+    def _tied(kind, where):
+        return json.dumps([kind, *where]).encode()
 
-    def _open(self, kind, sealed):
+    def _close(self, kind, value, *where):
+        """Encrypt for one place: the kind of row, its number and its readable columns."""
+        nonce = secrets.token_bytes(12)
+        return nonce + self._seal.encrypt(nonce, json.dumps(value).encode(), self._tied(kind, where))
+
+    def _open(self, kind, sealed, *where):
         try:
-            return json.loads(self._seal.decrypt(sealed[:12], sealed[12:], kind.encode()))
+            return json.loads(self._seal.decrypt(sealed[:12], sealed[12:], self._tied(kind, where)))
         except (InvalidTag, ValueError):
             raise WrongKey()
 
@@ -77,22 +82,25 @@ class Record:
 
     def add_contact(self, name, conn):
         """A contact exists from the moment the owner names it, before anyone answered."""
-        sealed = self._close('contact', {'name': name, 'made': time.time(), 'next_n': 1, 'compared': False,
-                                         'ready': False, 'calls_themselves': '', 'unchanging': True, 'gone': False})
-        return self.db.execute('INSERT INTO contacts (conn, sealed) VALUES (?, ?)', (conn, sealed)).lastrowid
+        about = {'name': name, 'made': time.time(), 'next_n': 1, 'compared': False,
+                 'ready': False, 'calls_themselves': '', 'unchanging': True, 'gone': False}
+        with self.db:                       # the row's number is part of what seals it
+            row = self.db.execute("INSERT INTO contacts (conn, sealed) VALUES (?, x'')", (conn,)).lastrowid
+            self.db.execute('UPDATE contacts SET sealed = ? WHERE id = ?', (self._close('contact', about, row), row))
+        return row
 
     def contacts(self):
-        return [dict(self._open('contact', sealed), row=row, contact=contact)
+        return [dict(self._open('contact', sealed, row), row=row, contact=contact)
                 for row, contact, sealed in self.db.execute('SELECT id, contact, sealed FROM contacts ORDER BY id')]
 
     def contact(self, row):
         found = self.db.execute('SELECT contact, sealed FROM contacts WHERE id = ?', (row,)).fetchone()
-        return dict(self._open('contact', found[1]), row=row, contact=found[0]) if found else None
+        return dict(self._open('contact', found[1], row), row=row, contact=found[0]) if found else None
 
     def _change_contact(self, row, **values):
-        known = self._open('contact', self.db.execute('SELECT sealed FROM contacts WHERE id = ?', (row,)).fetchone()[0])
+        known = self._open('contact', self.db.execute('SELECT sealed FROM contacts WHERE id = ?', (row,)).fetchone()[0], row)
         known.update(values)
-        self.db.execute('UPDATE contacts SET sealed = ? WHERE id = ?', (self._close('contact', known), row))
+        self.db.execute('UPDATE contacts SET sealed = ? WHERE id = ?', (self._close('contact', known, row), row))
         return known
 
     def take_contacts(self, listed):
@@ -120,13 +128,21 @@ class Record:
 
     def _message(self, row):
         number, contact_row, out, item, mail_id, sealed = row
-        return dict(self._open('message', sealed), row=number, contact_row=contact_row, out=bool(out),
+        return dict(self._open('message', sealed, number, contact_row, int(out), mail_id), row=number, contact_row=contact_row, out=bool(out),
                     item=item, mail_id=mail_id)
 
     def _save(self, message):
         body = {k: v for k, v in message.items() if k not in ('row', 'contact_row', 'out', 'item', 'mail_id')}
         self.db.execute('UPDATE messages SET item = ?, sealed = ? WHERE id = ?',
-                        (message['item'], self._close('message', body), message['row']))
+                        (message['item'], self._close('message', body, message['row'], message['contact_row'],
+                                                      int(message['out']), message['mail_id']), message['row']))
+
+    def _add(self, contact_row, out, item, mail_id, body):
+        row = self.db.execute("INSERT INTO messages (contact_row, out, item, mail_id, sealed) VALUES (?, ?, ?, ?, x'')",
+                              (contact_row, int(out), item, mail_id)).lastrowid
+        self.db.execute('UPDATE messages SET sealed = ? WHERE id = ?',
+                        (self._close('message', body, row, contact_row, int(out), mail_id), row))
+        return row
 
     def messages(self, contact_row):
         rows = self.db.execute('SELECT id, contact_row, out, item, mail_id, sealed FROM messages '
@@ -140,10 +156,8 @@ class Record:
             n = self.contact(contact_row)['next_n']
             self._change_contact(contact_row, next_n=n + 1)
             mail_id = secrets.token_urlsafe(16)
-            sealed = self._close('message', {'text': text, 'n': n, 'state': 'waiting', 'written': time.time(),
-                                             'handed': None, 'reason': None})
-            row = self.db.execute('INSERT INTO messages (contact_row, out, item, mail_id, sealed) VALUES (?, 1, NULL, ?, ?)',
-                                  (contact_row, mail_id, sealed)).lastrowid
+            row = self._add(contact_row, True, None, mail_id, {
+                'text': text, 'n': n, 'state': 'waiting', 'written': time.time(), 'handed': None, 'reason': None})
             self.db.execute('COMMIT')
         except BaseException:
             self.db.execute('ROLLBACK')
@@ -202,10 +216,9 @@ class Record:
         state = OUT_STATES.get(item['state'], 'waiting')
         if not known:
             # Sent by this mailbox, but not in the record (a record that was lost or restored).
-            sealed = self._close('message', {'text': item['text'], 'n': item['n'], 'state': state, 'written': None,
-                                             'handed': None, 'reason': None, 'time': item['time'], 'taken_over': True})
-            self.db.execute('INSERT INTO messages (contact_row, out, item, mail_id, sealed) VALUES (?, 1, ?, ?, ?)',
-                            (contact_row, item['item'], item['mail_id'], sealed))
+            self._add(contact_row, True, item['item'], item['mail_id'], {
+                'text': item['text'], 'n': item['n'], 'state': state, 'written': None,
+                'handed': None, 'reason': None, 'time': item['time'], 'taken_over': True})
             return 1
         message = known[0]
         if message['state'] == 'delivered':
@@ -224,17 +237,19 @@ class Record:
                 same = [m for m in self._find(contact_row, False, mail_id=item['mail_id'])
                         if m['versions'][0]['text'] == item['text'] and not m.get('repeat_of')]
                 repeat = same[0]['row'] if same else None
-            sealed = self._close('message', {
+            self._add(contact_row, False, item['item'], item['mail_id'], {
                 'n': item['n'], 'time': item['time'], 'arrived': time.time(), 'repeat_of': repeat,
                 'readable': item['text'] is not None, 'withdrawn': item['withdrawn'], 'vanishes': item['vanishes'],
                 'versions': [{'text': item['text'], 'seen': time.time()}]})
-            self.db.execute('INSERT INTO messages (contact_row, out, item, mail_id, sealed) VALUES (?, 0, ?, ?, ?)',
-                            (contact_row, item['item'], item['mail_id'], sealed))
             return 1
         message = known[0]
         before = json.dumps(message, sort_keys=True)
         if message['versions'][-1]['text'] != item['text']:
             # Mail does not change after it arrives. A later version is kept beside the first.
+            # The first is what arrived. Of a long row of changes only the newest are kept.
+            if len(message['versions']) >= MAX_VERSIONS:
+                del message['versions'][1]
+                message['more_versions'] = True
             message['versions'].append({'text': item['text'], 'seen': time.time()})
         message['withdrawn'] = message['withdrawn'] or item['withdrawn']
         message['vanishes'] = message['vanishes'] or item['vanishes']
@@ -243,6 +258,8 @@ class Record:
         return 0
 
     def missing(self, contact_row):
-        """Running numbers of the contact's that we have not seen, below the highest we have."""
+        """How many of the contact's running numbers we have not seen, below the
+        highest we have. The numbers are the contact's own word, so this is
+        counted, never listed, and beyond MANY it is only "many"."""
         seen = {m['n'] for m in self.messages(contact_row) if not m['out'] and m.get('n')}
-        return sorted(set(range(1, max(seen, default=0) + 1)) - seen)
+        return min(max(seen, default=0) - len(seen), MANY)

@@ -34,7 +34,7 @@ class FakeMail:
              'mail_id': 'b' * 22, 'versions': [{'text': 'pay 100', 'seen': 1.0}, {'text': 'pay 900', 'seen': 2.0}]},
             {'row': 3, 'out': False, 'time': None, 'withdrawn': False, 'repeat_of': 2, 'n': 1, 'item': 5, 'mail_id': 'b' * 22,
              'versions': [{'text': 'pay 100', 'seen': 3.0}]},
-        ], [2]
+        ], 1
 
     def send(self, row, text, anyway=False):
         if not anyway:
@@ -127,9 +127,9 @@ def test_state_gives_only_what_the_page_needs(owner):
 def test_messages_show_the_first_version_and_hide_repeats(owner):
     owner('open')
     thread = owner('messages', contact=1)
-    assert thread['missing'] == [2] and [m['row'] for m in thread['messages']] == [1, 2]
+    assert thread['missing'] == 1 and [m['row'] for m in thread['messages']] == [1, 2]
     mine, theirs = thread['messages']
-    assert mine == {'row': 1, 'out': True, 'text': 'hello', 'state': 'delivered', 'reason': None, 'time': 5.0}
+    assert mine == {'row': 1, 'out': True, 'text': 'hello', 'state': 'delivered', 'reason': None, 'taken_over': False, 'time': 5.0}
     assert theirs['text'] == 'pay 100' and [v['text'] for v in theirs['changed']] == ['pay 900'] and theirs['withdrawn']
 
 
