@@ -156,7 +156,8 @@ The node's tunnel address contains its Stellar address. Used for mail, it would 
 | Files kept | 30 days (default 48 hours) | An attachment must outlast its message, with time left to fetch it |
 | Removed queues kept | 1 day (default 21) | Nothing stays longer than needed |
 | Passwords | One for the message server and another for the file server, which nodes receive with their access | Otherwise anyone may use our servers |
-| Limits | A share of the processor and of memory for each server, a fixed size for waiting messages and for files. **Not built: limits for each network address.** A node holds one connection for each contact, so a simple limit on connections would cut honest nodes off | One user must not be able to fill them. Until there are limits for each address, one member with the password can fill the stores and stop mail for all; the password is then changed |
+| Who may connect | Only network addresses the tunnel server has let in. It does so for a signed-in account whose access includes mail, for 26 hours at a time; Metavinci asks again while mail is on. Everyone else is refused before the password is asked for. Connections that are open stay open | Every node has the same password, so it will leak. With this a leaked password is of no use from outside, and whoever fills the servers is an account we can name and shut out |
+| Limits | A share of the processor and of memory for each server, a fixed size for waiting messages and for files, and a warning in the system's log at 70%. Not built: limits for each address on what an admitted node may use | One user must not be able to fill them |
 | Outgoing connections of the message server | To public addresses only, enforced for the service by systemd | It passes messages on to other servers, to any address a client names, and must not reach the machine's own programs or the hosting company's network |
 | Logs | Errors only, and no network addresses kept, also in whatever runs in front. The same for the tunnel server | |
 | Statistics, control port, name service | Off | Not needed |
@@ -408,7 +409,7 @@ What this does not give: agents share blind spots, especially in cryptography, a
 | Ordinary email or a private network | The private network first |
 | Name | Private Mail |
 | Who gets it | Everyone with tunnel access, trial included |
-| Who gets it first | Collective members, as a test group in stage 1b |
+| Who gets it first | Collective members and those who bought Node Access, as a test group in stage 1b. Trial accounts later |
 | Holding mail for nodes that are off | 14 days, with the small limits under "Limits" |
 | Mail and paying | Mail is part of Node Access and ends with it. Messages already there stay readable and exportable |
 | Keeping messages longer | The owner can export an archive to a file |

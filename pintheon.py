@@ -1854,7 +1854,7 @@ MAIL = Mail(os.path.join(MAIL_PATH, 'index'), MAIL_SOCKET) if MAIL_SOCKET else N
 MAIL_WORDS = {
     'closed': 'Private Mail is locked. Open it first.',
     'busy': 'Private Mail is busy fetching mail. Try again in a moment.',
-    'not-set-up': 'Private Mail is not set up yet. Metavinci sets it up for accounts that have it. At first these are Collective members.',
+    'not-set-up': 'Private Mail is not set up yet. Metavinci sets it up for accounts with Node Access or a Collective membership.',
     'bad-name': 'Give the contact a name of up to 60 characters, on one line.',
     'bad-text': 'Write something, up to 12,000 characters. Longer mail comes in a later version.',
     'bad-code': 'That is not a safety number.',
