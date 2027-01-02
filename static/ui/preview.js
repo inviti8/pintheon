@@ -4,6 +4,7 @@
 
 import { ApiError } from './api.js';
 import { answer as dataAnswer } from './preview-data.js';
+import { answer as mailAnswer } from './preview-mail.js';
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const id = (prefix) => prefix + Math.random().toString(36).slice(2, 12).toUpperCase();
@@ -110,6 +111,7 @@ const SLOW = ['/send_token', '/tokenize_file', '/send_file_token', '/publish_fil
 export const request = async (url, fields) => {
     await wait(SLOW.includes(url) ? 1500 : 250);
     if (url.startsWith('/data/')) return dataAnswer(url.slice(6), fields, state.file_list);
+    if (url.startsWith('/admin/mail/')) return mailAnswer(url.slice(12), fields);
     const answer = ANSWERS[url];
     if (!answer) throw new ApiError('The preview has no answer for ' + url, 400, null);
     return answer(fields);

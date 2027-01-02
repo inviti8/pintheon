@@ -80,7 +80,7 @@ The invitation works once. Whoever sees it on its way could use it first and pos
 - Only one-time invitations are accepted when pasting. Reusable addresses and group links are refused. A connection that turns out to be a group is removed and reported as a failed invitation.
 - An unused invitation is deleted by the node after 7 days.
 
-A contact sees only the name the owner chose to show them, which can differ per contact. It is never taken from the node's name or Stellar address.
+A contact is shown no name at all: every node calls itself "mail". It is never taken from the node's name or Stellar address. SimpleX's own "incognito" is not used, because a contact made with it starts with SimpleX's default settings and not with ours.
 
 ### The node keeps the record
 
@@ -428,10 +428,10 @@ What this does not give: agents share blind spots, especially in cryptography, a
 
 To be answered in stage 1a:
 
-- Where our id and number travel in a message, and whether SimpleX's app on a phone still shows such a message readably, with subjects and replies.
-- What happens when the bridge is stopped at the worst moments: during an upload, just after the server accepts a message, between an arrival and the node's record.
+- Whether SimpleX's app on a phone shows our messages readably, with subjects and replies. (Our id and number travel in a message kind of our own, which SimpleX carries unchanged together with the text. Tried between two libraries, not yet with the app.)
+- What happens when the bridge is stopped during an upload. (Stopped just after it took a message, in the middle of a burst of arrivals, and between an arrival and the node's record: nothing was lost or shown twice.)
 - Whether a restored backup recovers with every contact as described.
 - Whether attachments are kept encrypted on disk through the library, and that nothing readable is left in temporary files.
 - How the second container behaves under Docker Desktop on Windows and macOS: start, restart, update, the shared volume with its socket, its own network.
 - A real Raspberry Pi, also for memory: the library needed about 190 MB in the test. The node is started by Metavinci, a desktop program that runs after its user logs in. Whether everything returns by itself after a power cut, without a screen, has not been tried.
-- How the library's files are verified when the image is built.
+- Long text in parts, "Send again", attachments and new keys after a restore, none of which is built yet.

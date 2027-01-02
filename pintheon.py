@@ -30,6 +30,7 @@ import re
 from nodedata import DataStore, DataError
 from nodedata.set_aside import SetAside
 from nodedata.registry import Registry, allows_files, allows_database, database_level, HOMEPAGE
+from nodemail import Mail, MailError, LinkError, WrongKey
 from flask_limiter.util import get_remote_address
 
 app = Flask(__name__)
@@ -620,6 +621,8 @@ def _admin_page(page, session_data, preview=False):
         'wallet_qr': url_for('static', filename='stellar_wallet_qr.png'),
         'network': config.NETWORK,
         'version': config.VERSION,
+        # In the preview the Mail section is shown on sample data.
+        'mail': MAIL is not None or preview,
         'session': {
             'pub': session_data['pub'],
             'generator_pub': session_data['generator_pub'],
@@ -772,6 +775,8 @@ def _start_over():
     global PINTHEON, DATA, REGISTRY
     old = PINTHEON
     address, _ = old.account_summary()
+    if MAIL is not None:
+        MAIL.lock()                         # the bridge forgets the key
     aside = SetAside(config.DATA_DIR)
     # The node's own records go last: if the process dies part way, what is
     # left is still the old node and its login, not a new one showing old data.
@@ -779,6 +784,7 @@ def _start_over():
         (DATABASES_PATH, 'databases'),
         (CUSTOM_HOMEPAGE_PATH, 'custom_homepage'),
         (TOML_PATH, 'well-known'),
+        (MAIL_PATH, 'mail'),
         (os.path.join(config.DB_PATH, 'pintheon.ini'), os.path.join('db', 'pintheon.ini')),
         (DB_PATH, os.path.join('db', 'enc_db.json')),
     ])
@@ -910,6 +916,7 @@ def authorize():
     else:
         client_id = PINTHEON.bind_session_client(data['client_pub'])
         PINTHEON.authorized()
+        _mail_open_after_login()
         dash_data = PINTHEON.get_dashboard_data()
         if dash_data is None:
             return jsonify({'error': 'Cannot get dash data'}), 400
@@ -1808,6 +1815,185 @@ def _visitor_column(columns, name):
         if column['name'].lower() == str(name).lower():
             return column
     raise DataError(f'There is no column called "{str(name)[:64]}" here.')
+
+
+
+# ---------------------------------------------------------------------------
+# Private Mail (docs/PRIVATE_MAIL.md). A first version for tests: text only.
+# It is there only when the node is started with the mail bridge's socket.
+# ---------------------------------------------------------------------------
+
+MAIL_PATH = os.path.join(config.DATA_DIR, 'mail')
+MAIL_SOCKET = os.environ.get('PINTHEON_MAIL_SOCKET')
+MAIL_SMP = os.environ.get('PINTHEON_MAIL_SMP', '')
+MAIL_XFTP = os.environ.get('PINTHEON_MAIL_XFTP', '')
+MAIL = Mail(os.path.join(MAIL_PATH, 'index'), MAIL_SOCKET) if MAIL_SOCKET else None
+
+MAIL_WORDS = {
+    'closed': 'Private Mail is locked. Open it first.',
+    'bad-name': 'Give the contact a name of up to 60 characters, on one line.',
+    'bad-text': 'Write something, up to 12,000 characters. Longer mail comes in a later version.',
+    'bad-code': 'That is not a safety number.',
+    'not-an-invitation': 'That is not a one-time invitation. Addresses that can be used more than once, and group links, are not accepted.',
+    'bridge:not-an-invitation': 'That is not a one-time invitation. Addresses that can be used more than once, and group links, are not accepted.',
+    'bridge:invitation-used': 'This invitation was already used. If that was not you, tell the person who sent it.',
+    'bridge:own-invitation': 'This is an invitation you made yourself. Give it to the other person.',
+    'no-such-contact': 'That contact is not there, or has removed the connection.',
+    'not-connected-yet': 'Nobody has used this invitation yet.',
+    'not-compared': 'The safety number was not compared yet. Compare it, or choose "Send anyway".',
+    'old-mailbox': 'The mail program holds the mailbox of an earlier node, which this node cannot open.',
+    'has-a-record': 'This node has mail of its own. Nothing was deleted.',
+    'bridge:wrong-key': 'The mailbox could not be opened with this node\'s mail key.',
+    'bridge:settings-differ': 'The mail program did not accept its safety settings, so it was not started.',
+}
+
+
+def _mail_key():
+    """The mail key, sealed like the node's other secrets: only a login opens it."""
+    path = os.path.join(MAIL_PATH, 'key')
+    try:
+        with open(path) as f:
+            return PINTHEON._unseal(f.read())
+    except FileNotFoundError:
+        pass
+    key = secrets.token_urlsafe(32)
+    os.makedirs(MAIL_PATH, mode=0o700, exist_ok=True)
+    handle = os.open(path + '.new', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(handle, 'w') as f:
+        f.write(PINTHEON._seal(key))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(path + '.new', path)
+    return key
+
+
+_mail_opening = threading.Lock()
+
+
+def _mail_open():
+    # One at a time: the login and the page may both ask, and only one key may ever be made.
+    with _mail_opening:
+        if not MAIL.is_open:
+            MAIL.open(_mail_key(), MAIL_SMP, MAIL_XFTP)
+
+
+def _mail_open_after_login():
+    """Logging in opens the mailbox, so that mail is fetched. A mailbox that
+    does not open never stands in the way of the login."""
+    if MAIL is None:
+        return
+
+    def quietly():
+        try:
+            _mail_open()
+        except Exception as error:
+            print(f'Private Mail did not open: {type(error).__name__}')
+    threading.Thread(target=quietly, daemon=True).start()
+
+
+def mail_route(action):
+    def decorator(f):
+        @require_local_access
+        @require_fields(['token', 'client_pub'], source='json')
+        @require_session_state(state='idle', active=True)
+        @require_token_verification('client_pub', 'token', source='json')
+        def checked():
+            return f(request.get_json())
+
+        def wrapper():
+            if MAIL is None:
+                abort(404)
+            if _too_large():
+                return jsonify({'error': 'That is too much to send at once.'}), 413
+            try:
+                return jsonify(checked())
+            except ABSURD_INPUT:
+                return jsonify({'error': 'The request is not understood.'}), 400
+            except MailError as error:
+                return jsonify({'error': MAIL_WORDS.get(error.reason, 'Private Mail could not do that.'), 'reason': error.reason}), 400
+            except LinkError:
+                return jsonify({'error': 'The mail program is not running, or stopped answering. Private Mail is locked until you open it again.', 'reason': 'no-bridge'}), 503
+            except WrongKey:
+                return jsonify({'error': 'The record of your mail could not be opened with this node\'s mail key.', 'reason': 'wrong-key'}), 500
+
+        checked.__name__ = 'mail_' + action
+        # Under /admin so that the image's proxy rules already let it through.
+        app.add_url_rule('/admin/mail/' + action, endpoint='mail_' + action, view_func=wrapper, methods=['POST'])
+        return f
+    return decorator
+
+
+def _mail_state():
+    if not MAIL.is_open:
+        return {'open': False, 'contacts': []}
+    shown = ('row', 'name', 'ready', 'compared', 'calls_themselves', 'gone', 'unchanging')
+    return {'open': True, 'contacts': [dict({k: c[k] for k in shown}, unexpected=bool(c.get('unexpected')))
+                                       for c in MAIL.contacts()]}
+
+
+@mail_route('state')
+def mail_state(data):
+    return _mail_state()
+
+
+@mail_route('open')
+def mail_open(data):
+    _mail_open()
+    return _mail_state()
+
+
+@mail_route('lock')
+def mail_lock(data):
+    MAIL.lock()
+    return _mail_state()
+
+
+@mail_route('erase_old')
+def mail_erase_old(data):
+    MAIL.erase_old_mailbox()
+    _mail_open()
+    return _mail_state()
+
+
+@mail_route('invite')
+def mail_invite(data):
+    return MAIL.invite(data.get('name'))
+
+
+@mail_route('accept')
+def mail_accept(data):
+    return MAIL.accept(data.get('name'), data.get('link'))
+
+
+@mail_route('messages')
+def mail_messages(data):
+    messages, missing = MAIL.messages(data.get('contact'))
+    shown = []
+    for m in messages:
+        if m['out']:
+            shown.append({'row': m['row'], 'out': True, 'text': m['text'], 'state': m['state'], 'reason': m.get('reason'),
+                          'time': m.get('written') or m.get('time')})
+        elif not m.get('repeat_of'):
+            shown.append({'row': m['row'], 'out': False, 'time': m.get('time'), 'withdrawn': m['withdrawn'],
+                          # The first version is the message. Later ones are shown beside it, dated.
+                          'text': m['versions'][0]['text'],
+                          'changed': [{'text': v['text'], 'seen': v['seen']} for v in m['versions'][1:]]})
+    return {'messages': shown, 'missing': missing}
+
+
+@mail_route('safety')
+def mail_safety(data):
+    return {'code': MAIL.safety(data.get('contact'))}
+
+
+@mail_route('compared')
+def mail_compared(data):
+    return {'compared': MAIL.compared(data.get('contact'), data.get('code'))}
+
+
+@mail_route('send')
+def mail_send(data):
+    return {'row': MAIL.send(data.get('contact'), data.get('text'), anyway=data.get('anyway') is True)}
 
 
 @app.route('/data/client.js', methods=['GET'])

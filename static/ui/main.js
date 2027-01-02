@@ -7,6 +7,7 @@ import { Apps } from './apps.js';
 import { Data } from './data.js';
 import { Settings, applyTheme } from './settings.js';
 import { Advanced } from './advanced.js';
+import { Mail } from './mail.js';
 import { Button, Notice } from './widgets.js';
 
 const HEARTBEAT_MS = 10000;
@@ -14,9 +15,10 @@ const SECTIONS = [
     { id: 'files', label: 'Files', view: Files },
     { id: 'data', label: 'Data', view: Data, wide: true },
     { id: 'apps', label: 'Apps', view: Apps },
+    { id: 'mail', label: 'Mail', view: Mail, needs: 'mail' },
     { id: 'settings', label: 'Settings', view: Settings },
     { id: 'advanced', label: 'Advanced', view: Advanced },
-];
+].filter((s) => !s.needs || session.boot[s.needs]);
 
 // The address after # is a section, then optionally a place inside it: #data/<database>.
 const place = () => window.location.hash.slice(1) || 'files';
