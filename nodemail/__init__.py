@@ -20,7 +20,7 @@ __all__ = ['Mail', 'MailError', 'LinkError', 'WrongKey']
 MAX_TEXT = 12_000           # one message; longer text comes with stage 1b
 MAX_PAGES = 20_000          # of one conversation, when all of it is compared
 CATCH_UP_TIME = 300         # seconds for one comparison with the bridge
-WAIT = 15                   # seconds a request waits for its turn
+WAIT = 3                    # seconds a request waits for its turn: the node answers one request at a time
 NAME = re.compile(r'[^\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]{1,60}')
 
 

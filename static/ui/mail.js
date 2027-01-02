@@ -240,7 +240,9 @@ export const Mail = ({ path }) => {
             ${problem ? html`<${Notice}>${problem.message}<//>` : null}
             ${problem && problem.reason === 'old-mailbox' ? html`<p><${Button} kind="danger" onClick=${() => setDialog('erase')}>Delete the old mailbox…<//></p>` : null}
 
-            ${state && !state.open ? html`
+            ${state && !state.open && state.opening ? html`
+                <p class="muted">Private Mail is opening. On a slow disk this can take a minute.</p>` : null}
+            ${state && !state.open && !state.opening ? html`
                 <p>Private Mail is locked. Mail for you waits on the server meanwhile.</p>
                 <${Button} busy=${busy} onClick=${press('open')}>Open<//>` : null}
 

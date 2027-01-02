@@ -1854,6 +1854,7 @@ MAIL = Mail(os.path.join(MAIL_PATH, 'index'), MAIL_SOCKET) if MAIL_SOCKET else N
 MAIL_WORDS = {
     'closed': 'Private Mail is locked. Open it first.',
     'busy': 'Private Mail is busy fetching mail. Try again in a moment.',
+    'opening': 'Private Mail is opening. On a slow disk this can take a minute.',
     'not-set-up': 'Private Mail is not set up yet. Metavinci sets it up for accounts with Node Access or a Collective membership.',
     'bad-name': 'Give the contact a name of up to 60 characters, on one line.',
     'bad-text': 'Write something, up to 12,000 characters. Longer mail comes in a later version.',
@@ -1899,12 +1900,17 @@ def _mail_key():
 _mail_opening = threading.Lock()
 
 
-def _mail_open():
+def _mail_open(wait=True):
     # One at a time: the login and the page may both ask, and only one key may ever be made.
-    with _mail_opening:
+    # A request does not wait for the other: the node answers one request at a time.
+    if not _mail_opening.acquire(blocking=wait):
+        raise MailError('opening')
+    try:
         if not MAIL.is_open:
             smp, xftp = _mail_servers()       # before a key is made: nothing is created on a node without mail
             MAIL.open(_mail_key(), smp, xftp)
+    finally:
+        _mail_opening.release()
 
 
 def _mail_open_after_login():
@@ -1958,7 +1964,7 @@ def mail_route(action):
 
 def _mail_state():
     if not MAIL.is_open:
-        return {'open': False, 'contacts': []}
+        return {'open': False, 'opening': _mail_opening.locked(), 'contacts': []}
     shown = ('row', 'name', 'ready', 'compared', 'calls_themselves', 'gone', 'unchanging')
     return {'open': True, 'contacts': [dict({k: c[k] for k in shown}, unexpected=bool(c.get('unexpected')))
                                        for c in MAIL.contacts()]}
@@ -1971,7 +1977,7 @@ def mail_state(data):
 
 @mail_route('open')
 def mail_open(data):
-    _mail_open()
+    _mail_open(wait=False)
     return _mail_state()
 
 
@@ -1984,7 +1990,7 @@ def mail_lock(data):
 @mail_route('erase_old')
 def mail_erase_old(data):
     MAIL.erase_old_mailbox()
-    _mail_open()
+    _mail_open(wait=False)
     return _mail_state()
 
 
