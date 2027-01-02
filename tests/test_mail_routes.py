@@ -1,16 +1,22 @@
 """Private Mail's routes: who may call them, and what reaches the owner."""
 import pytest
 
+import json
+
 from conftest import Client, login
 from nodemail import MailError, LinkError
 
 
+SERVERS = {'smp': 'smp://' + 'f' * 43 + '=:' + 'p' * 32 + '@smp.example.org:5223',
+           'xftp': 'xftp://' + 'g' * 43 + '=:' + 'q' * 32 + '@xftp.example.org:5443'}
+
+
 class FakeMail:
     def __init__(self):
-        self.is_open, self.opened_with, self.sent, self.locked = False, None, [], 0
+        self.is_open, self.opened_with, self.sent, self.locked, self.servers = False, None, [], 0, None
 
     def open(self, key, smp, xftp):
-        self.opened_with, self.is_open = key, True
+        self.opened_with, self.is_open, self.servers = key, True, (smp, xftp)
 
     def lock(self):
         self.is_open, self.locked = False, self.locked + 1
@@ -45,6 +51,9 @@ def mail(app_module, monkeypatch, tmp_path):
     fake = FakeMail()
     monkeypatch.setattr(app_module, 'MAIL', fake)
     monkeypatch.setattr(app_module, 'MAIL_PATH', str(tmp_path / 'mail'))
+    monkeypatch.setattr(app_module, 'MAIL_SERVERS_FILE', str(tmp_path / 'mail' / 'servers.json'))
+    (tmp_path / 'mail').mkdir()
+    (tmp_path / 'mail' / 'servers.json').write_text(json.dumps(SERVERS))
     return fake
 
 
@@ -151,6 +160,35 @@ def test_login_opens_the_mailbox_and_a_broken_one_does_not_stop_the_login(machin
     machine.end_session()
     response, _ = login(new_browser(), machine, Client())
     assert response.status_code == 200
+
+
+def test_the_servers_come_from_the_file_metavinci_writes(owner, mail, tmp_path):
+    owner('open')
+    assert mail.servers == (SERVERS['smp'], SERVERS['xftp'])
+    owner('lock')
+    changed = dict(SERVERS, smp=SERVERS['smp'].replace('p' * 32, 'n' * 32))
+    (tmp_path / 'mail' / 'servers.json').write_text(json.dumps(changed))
+    owner('open')
+    assert mail.servers[0] == changed['smp']        # read again at every opening
+
+
+@pytest.mark.parametrize('content', [
+    None, '', 'not json', '[]', '{}', json.dumps({'smp': SERVERS['smp']}),
+    json.dumps(dict(SERVERS, smp=SERVERS['xftp'])),                 # the wrong kind
+    json.dumps(dict(SERVERS, smp=SERVERS['smp'] + ' /_stop')),      # something attached
+    json.dumps(dict(SERVERS, xftp=7)),
+])
+def test_without_good_addresses_mail_is_not_set_up_and_nothing_is_made(owner, mail, tmp_path, content):
+    import time
+    time.sleep(0.2)                             # the login's own opening is over
+    mail.lock()
+    mail.opened_with = None
+    (tmp_path / 'mail' / 'key').unlink(missing_ok=True)
+    path = tmp_path / 'mail' / 'servers.json'
+    path.unlink() if content is None else path.write_text(content)
+    answer = owner('open', status=400)
+    assert answer['reason'] == 'not-set-up' and 'not set up yet' in answer['error']
+    assert mail.opened_with is None and not (tmp_path / 'mail' / 'key').exists()
 
 
 def test_only_one_key_is_ever_made(owner, mail, app_module, monkeypatch, tmp_path):

@@ -1825,12 +1825,35 @@ def _visitor_column(columns, name):
 
 MAIL_PATH = os.path.join(config.DATA_DIR, 'mail')
 MAIL_SOCKET = os.environ.get('PINTHEON_MAIL_SOCKET')
-MAIL_SMP = os.environ.get('PINTHEON_MAIL_SMP', '')
-MAIL_XFTP = os.environ.get('PINTHEON_MAIL_XFTP', '')
+# Where the mail servers are. Metavinci fetches the two addresses for an owner
+# with tunnel access and writes them into the running node; they carry the
+# servers' passwords, so they are in no image and no container setting.
+MAIL_SERVERS_FILE = os.path.join(MAIL_PATH, 'servers.json')
+MAIL_SERVER_ADDRESS = re.compile(r'(smp|xftp)://[A-Za-z0-9_=-]{20,90}(:[A-Za-z0-9._~!*-]{1,90})?@[A-Za-z0-9.-]{1,120}(:\d{1,5})?')
+
+
+def _mail_servers():
+    """The two addresses, or MailError('not-set-up'). Read each time the mailbox
+    is opened, so that a changed address needs no restart."""
+    found = {'smp': os.environ.get('PINTHEON_MAIL_SMP'), 'xftp': os.environ.get('PINTHEON_MAIL_XFTP')}   # for tests
+    if not all(found.values()):
+        try:
+            with open(MAIL_SERVERS_FILE, encoding='utf-8') as f:
+                found = json.loads(f.read(8192))
+        except (OSError, ValueError):
+            raise MailError('not-set-up')
+    if not isinstance(found, dict):
+        raise MailError('not-set-up')
+    for kind in ('smp', 'xftp'):
+        address = found.get(kind)
+        if not isinstance(address, str) or not MAIL_SERVER_ADDRESS.fullmatch(address) or not address.startswith(kind + ':'):
+            raise MailError('not-set-up')
+    return found['smp'], found['xftp']
 MAIL = Mail(os.path.join(MAIL_PATH, 'index'), MAIL_SOCKET) if MAIL_SOCKET else None
 
 MAIL_WORDS = {
     'closed': 'Private Mail is locked. Open it first.',
+    'not-set-up': 'Private Mail is not set up yet. Metavinci sets it up for accounts that have it. At first these are Collective members.',
     'bad-name': 'Give the contact a name of up to 60 characters, on one line.',
     'bad-text': 'Write something, up to 12,000 characters. Longer mail comes in a later version.',
     'bad-code': 'That is not a safety number.',
@@ -1874,7 +1897,8 @@ def _mail_open():
     # One at a time: the login and the page may both ask, and only one key may ever be made.
     with _mail_opening:
         if not MAIL.is_open:
-            MAIL.open(_mail_key(), MAIL_SMP, MAIL_XFTP)
+            smp, xftp = _mail_servers()       # before a key is made: nothing is created on a node without mail
+            MAIL.open(_mail_key(), smp, xftp)
 
 
 def _mail_open_after_login():
@@ -1886,6 +1910,9 @@ def _mail_open_after_login():
     def quietly():
         try:
             _mail_open()
+        except MailError as error:
+            if error.reason != 'not-set-up':
+                print(f'Private Mail did not open: {error.reason}')
         except Exception as error:
             print(f'Private Mail did not open: {type(error).__name__}')
     threading.Thread(target=quietly, daemon=True).start()

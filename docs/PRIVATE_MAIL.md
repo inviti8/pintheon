@@ -59,7 +59,7 @@ SimpleX is a messaging network without user accounts. Two parties share message 
 SimpleX's terminal program is not used: the library takes the mailbox key in memory, opens no control port and prints no message text.
 
 - The node and the bridge talk over one connection, a socket in a Docker volume that only these two containers share and that holds nothing else. Files travel over the same connection. There is no shared folder.
-- The mail container is on a network of its own. From it the internet can be reached, but not the node's ports and not the computer. It publishes no port.
+- From the mail container only the internet can be reached: not the node's ports, not the computer, not the local network. A Docker network of its own does not give that, so the image blocks local and private addresses itself before the bridge starts, closes IPv6, then gives up all rights, and does not start if it cannot. It publishes no port.
 - The node trusts nothing that comes from the bridge: it checks every answer itself, as if a stranger had sent it.
 
 So mail does not pass through the tunnel, and nothing new on the node is reachable from the internet.
